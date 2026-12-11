@@ -7,9 +7,8 @@ on:
         required: false
         default: true
         type: boolean
-  # Phase 3 activation (uncomment after manual pilot sign-off):
-  # schedule:
-  #   - cron: "23 1 * * 1"
+  schedule:
+    - cron: "23 1 * * 1"
 permissions:
   contents: read
   issues: write

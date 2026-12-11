@@ -664,6 +664,117 @@ class WorkflowPolicyTests(unittest.TestCase):
                     errors = cwp.check_repository(root)
                     self.assertTrue(errors, f"Expected policy error for {label}: {entry!r}")
 
+    def test_phase3_scheduled_triggers_and_lab_sync_manual_only(self):
+        import check_workflow_policy as cwp
+        import yaml
+
+        wf_dir = ROOT / ".github" / "workflows"
+
+        def load_on(filename: str) -> dict:
+            path = wf_dir / filename
+            doc = cwp._parse_frontmatter(path) if path.suffix == ".md" else yaml.safe_load(path.read_text(encoding="utf-8"))
+            raw_on = doc["on"] if "on" in doc else doc[True]
+            self.assertIsInstance(raw_on, dict, f"{filename}: expected mapping under 'on'")
+            return raw_on
+
+        expected_crons = {
+            "upstream-drift.yml": "23 1 * * 1",
+            "maintenance-status.yml": "43 * * * *",
+            "lab-audit.md": "17 2 1,16 * *",
+            "lab-audit.lock.yml": "17 2 1,16 * *",
+            "maintenance-triage.md": "17 1 * * *",
+            "maintenance-triage.lock.yml": "17 1 * * *",
+        }
+        for filename, cron in expected_crons.items():
+            with self.subTest(workflow=filename):
+                on_cfg = load_on(filename)
+                self.assertIn("workflow_dispatch", on_cfg)
+                self.assertIn("schedule", on_cfg)
+                crons = [entry["cron"] for entry in on_cfg["schedule"]]
+                self.assertEqual(crons, [cron])
+
+        for filename in ("maintenance-status.yml", "maintenance-triage.md", "maintenance-triage.lock.yml"):
+            with self.subTest(event_triggers=filename):
+                on_cfg = load_on(filename)
+                self.assertIn("issues", on_cfg)
+                self.assertIn("issue_comment", on_cfg)
+
+        for filename in ("lab-sync.md", "lab-sync.lock.yml"):
+            with self.subTest(manual_only=filename):
+                on_cfg = load_on(filename)
+                self.assertIn("workflow_dispatch", on_cfg)
+                self.assertNotIn("schedule", on_cfg)
+                self.assertNotIn("issues", on_cfg)
+                self.assertNotIn("issue_comment", on_cfg)
+
+    def test_phase3_agentic_workflows_live_and_lab_sync_github_app(self):
+        import check_workflow_policy as cwp
+        import yaml
+
+        wf_dir = ROOT / ".github" / "workflows"
+        for stem in ("lab-audit", "maintenance-triage", "lab-sync"):
+            with self.subTest(workflow=stem):
+                fm = cwp._parse_frontmatter(wf_dir / f"{stem}.md")
+                safe_outputs = fm.get("safe-outputs") or {}
+                self.assertIs(safe_outputs.get("staged"), False)
+
+                lock_doc = yaml.safe_load((wf_dir / f"{stem}.lock.yml").read_text(encoding="utf-8"))
+                safe_job = lock_doc["jobs"]["safe_outputs"]
+                for step in safe_job.get("steps", []):
+                    env = step.get("env") or {}
+                    self.assertNotEqual(str(env.get("GH_AW_SAFE_OUTPUTS_STAGED", "")).lower(), "true")
+
+        sync_fm = cwp._parse_frontmatter(wf_dir / "lab-sync.md")
+        app_cfg = sync_fm["safe-outputs"]["create-pull-request"].get("github-app")
+        self.assertIsInstance(app_cfg, dict)
+        self.assertEqual(app_cfg.get("client-id"), "${{ vars.TEXTBOOK_APP_CLIENT_ID }}")
+        self.assertEqual(app_cfg.get("private-key"), "${{ secrets.TEXTBOOK_APP_PRIVATE_KEY }}")
+        self.assertIs(app_cfg.get("ignore-if-missing"), True)
+
+        sync_lock_doc = yaml.safe_load((wf_dir / "lab-sync.lock.yml").read_text(encoding="utf-8"))
+        safe_job_yaml = yaml.safe_dump(sync_lock_doc["jobs"]["safe_outputs"])
+        agent_job_yaml = yaml.safe_dump(sync_lock_doc["jobs"]["agent"])
+        self.assertIn("TEXTBOOK_APP_CLIENT_ID", safe_job_yaml)
+        self.assertIn("TEXTBOOK_APP_PRIVATE_KEY", safe_job_yaml)
+        self.assertIn("create-github-app-token", safe_job_yaml)
+        self.assertNotIn("TEXTBOOK_APP_PRIVATE_KEY", agent_job_yaml)
+
+    def test_phase3_prompt_markers_have_no_html_comments_or_empty_backticks(self):
+        import re
+
+        wf_dir = ROOT / ".github" / "workflows"
+        empty_backticks_re = re.compile(r"(?m)(?:^|[ \t])``(?:[ \t]|$)")
+
+        def prompt_body(path: Path) -> str:
+            text = path.read_text(encoding="utf-8")
+            parts = text.split("---\n", 2)
+            self.assertEqual(len(parts), 3, f"{path.name}: expected YAML frontmatter + body")
+            return parts[2]
+
+        audit_body = prompt_body(wf_dir / "lab-audit.md")
+        self.assertNotIn("<!--", audit_body)
+        self.assertNotIn("-->", audit_body)
+        self.assertNotIn("``", audit_body)
+        self.assertIsNone(empty_backticks_re.search(audit_body))
+        self.assertIn("Audit key: `${{ needs.pre_activation.outputs.audit_key }}`", audit_body)
+
+        triage_body = prompt_body(wf_dir / "maintenance-triage.md")
+        self.assertNotIn("<!--", triage_body)
+        self.assertNotIn("-->", triage_body)
+        self.assertNotIn("``", triage_body)
+        self.assertIsNone(empty_backticks_re.search(triage_body))
+        self.assertIn("#maintenance-snapshot-${{ needs.pre_activation.outputs.key }}", triage_body)
+
+        for lock_name in ("lab-audit.lock.yml", "maintenance-triage.lock.yml", "lab-sync.lock.yml"):
+            with self.subTest(lock=lock_name):
+                lock_text = (wf_dir / lock_name).read_text(encoding="utf-8")
+                self.assertIsNone(
+                    empty_backticks_re.search(lock_text),
+                    f"{lock_name}: found empty backtick remnant",
+                )
+                self.assertNotIn("<!-- lab-audit-key:", lock_text)
+                self.assertNotIn("<!-- maintenance-snapshot:", lock_text)
+
 
 if __name__ == "__main__":
     unittest.main()

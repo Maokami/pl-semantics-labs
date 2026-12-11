@@ -11,16 +11,16 @@ deduplication fingerprints, read-only agent permissions, and `safe-outputs` isol
 The repository runs **8 workflows** (5 deterministic `.yml` workflows and 3 `gh-aw v1.2.2`
 agentic `.md`/`.lock.yml` workflows):
 
-| Workflow | File | Type | Triggers (Phase 2 Pilot) | Model / Budget / Turns / Credits | Permissions & Write Boundary | Concurrency (`cancel-in-progress`) |
+| Workflow | File | Type | Triggers (Phase 3 Active) | Model / Budget / Turns / Credits | Permissions & Write Boundary | Concurrency (`cancel-in-progress`) |
 |---|---|---|---|---|---|---|
 | **Workbook checks** | `checks.yml` | Deterministic | `push`, `pull_request` | `$0` (Lean build, `starters.py`, `check_labs.py`, `readings.py`, lock + policy + unit tests) | `contents: read` | `checks-<pr\|ref>` (`true`) |
-| **Upstream textbook drift** | `upstream-drift.yml` | Deterministic | `workflow_dispatch` (`dry_run: true`); Phase 3 `schedule` (`23 1 * * 1`) | `$0` (`tools/check_upstream_drift.py`) | `contents: read`, `issues: write` (single idempotent `[upstream drift]` issue) | `upstream-drift` (`false`) |
+| **Upstream textbook drift** | `upstream-drift.yml` | Deterministic | `schedule` (`23 1 * * 1`), `workflow_dispatch` (`dry_run: true`) | `$0` (`tools/check_upstream_drift.py`) | `contents: read`, `issues: write` (single idempotent `[upstream drift]` issue) | `upstream-drift` (`false`) |
 | **PR activity** | `pr-activity.yml` | Deterministic | `pull_request` (`main`, 7 lifecycle/sync types) | `$0` (unprivileged wake-up signal only) | `{}` (zero permissions, no secrets, no artifacts) | None (2m no-op) |
-| **Maintenance status** | `maintenance-status.yml` | Deterministic | `workflow_dispatch` (`dry_run: true`, `reconcile_dry_run: true`); Phase 3 `schedule` (`43 * * * *`), `issues`, `issue_comment` | `$0` (`tools/maintenance_status.py` + `tools/automation_reconcile.py`) | Top-level `{}`; `refresh`: `issues: write`; `reconcile`: `actions: write` (human/schedule only) | `maintenance-status` (`false`) |
+| **Maintenance status** | `maintenance-status.yml` | Deterministic | `schedule` (`43 * * * *`), `issues`, `issue_comment`, `workflow_dispatch` (`dry_run: true`, `reconcile_dry_run: true`) | `$0` (`tools/maintenance_status.py` + `tools/automation_reconcile.py`) | Top-level `{}`; `refresh`: `issues: write`; `reconcile`: `actions: write` (human/schedule only; `RECONCILE_DRY_RUN=true` during week-1 observation) | `maintenance-status` (`false`) |
 | **Maintenance dispatch** | `maintenance-dispatch.yml` | Deterministic | `workflow_run` (`PR activity`, `base=main` verified by `pr_event.py`), `workflow_dispatch` (`dry_run: true`) | `$0` (`tools/pr_event.py` `v0.4.1` single-owner resolution + App dispatch) | Top-level `{}`; `pr_event` read-only; `dispatch` `actions: write` | `maintenance-dispatch-<head_repo>-<head_branch>` (`false`) |
-| **Lab reading audit** | `lab-audit.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`session`, `force`); Phase 3 `schedule` (`17 2 1,16 * *`) | `haiku` / `$0.50` / `16` / `25` / `12m` | `agent`: `contents: read`, `issues: read`; `safe-outputs`: **`staged: true`**, `create-issue` (`max: 1`) | `lab-audit` (`false`) |
-| **Maintenance triage** | `maintenance-triage.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`force`, `issue_number`); Phase 3 `schedule` (`17 1 * * *`), `issues`, `issue_comment` | `sonnet` / `$1.00` / `24` / `60` / `12m` | `agent`: read-only (`checkout: false`, `bash: false`, `edit: false`); `safe-outputs`: **`staged: true`**, `update-issue` (`max: 1`, `create-issue: false`) | `maintenance-triage` (`false`) |
-| **Lab upstream sync** | `lab-sync.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`scope`, `force`) **manual only** (no schedule) | `sonnet` / `$2.00` / `30` / `100` / `20m` | `agent`: `contents/issues/pull-requests: read`; `safe-outputs`: **`staged: true`**, `create-pull-request` (`draft: true`, `max: 1`, `allowed-files` excludes `.github/**` & policy scripts) | `lab-sync` (`false`) |
+| **Lab reading audit** | `lab-audit.md` / `.lock.yml` | `gh-aw v1.2.2` | `schedule` (`17 2 1,16 * *`), `workflow_dispatch` (`session`, `force`) | `haiku` / `$0.50` / `16` / `25` / `12m` | `agent`: `contents: read`, `issues: read`; `safe-outputs`: **`staged: false`**, `create-issue` (`max: 1`) | `lab-audit` (`false`) |
+| **Maintenance triage** | `maintenance-triage.md` / `.lock.yml` | `gh-aw v1.2.2` | `schedule` (`17 1 * * *`), `issues`, `issue_comment`, `workflow_dispatch` (`force`, `issue_number`) | `sonnet` / `$1.00` / `24` / `60` / `12m` | `agent`: read-only (`checkout: false`, `bash: false`, `edit: false`); `safe-outputs`: **`staged: false`**, `update-issue` (`max: 1`, `create-issue: false`) | `maintenance-triage` (`false`) |
+| **Lab upstream sync** | `lab-sync.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`scope`, `force`) **manual only** (no schedule) | `sonnet` / `$2.00` / `30` / `100` / `20m` | `agent`: `contents/issues/pull-requests: read`; `safe-outputs`: **`staged: false`**, `create-pull-request` (`github-app` via `maokami-pl-textbook`, `draft: true`, `max: 1`, `allowed-files` excludes `.github/**` & policy scripts) | `lab-sync` (`false`) |
 
 ## 2. Security, Reliability, and Cost Boundaries
 
@@ -64,8 +64,8 @@ agentic `.md`/`.lock.yml` workflows):
      (excluding startup/input validation failures), and UTC daily automatic run caps (`lab-audit`: 2,
      `maintenance-triage`: 12, `lab-sync`: 4; manual human dispatches are exempt from the daily cap).
    - Every agentic workflow declares `threat-detection` on `claude`/`haiku`, explicit
-     `--max-budget-usd <= 2.00`, `max-turns <= 50`, `max-ai-credits <= 100`, and `staged: true`
-     for Phase 2 pilot safety.
+     `--max-budget-usd <= 2.00`, `max-turns <= 50`, `max-ai-credits <= 100`, and live
+     `safe-outputs` (`staged: false`) in Phase 3 after Phase 2 pilot sign-off.
    - `tools/check_workflow_locks.py` verifies `gh aw version v1.2.2` and byte-exact compilation
      of all `.lock.yml` files and `.github/aw/actions-lock.json` on every PR.
 
@@ -97,11 +97,11 @@ existing `maokami-pl-textbook` GitHub App already operating on `Maokami/programm
 | Name | Kind | Recommended Pilot Value | Purpose |
 |---|---|---|---|
 | `ANTHROPIC_API_KEY` | Secret | *(existing Anthropic key)* | Enables Claude inference in `lab-audit`, `maintenance-triage`, and `lab-sync` |
-| `TEXTBOOK_APP_CLIENT_ID` | Variable | *(Client ID of `maokami-pl-textbook`)* | Identifies the shared GitHub App for `maintenance-dispatch` (and Phase 3 `lab-sync`) |
+| `TEXTBOOK_APP_CLIENT_ID` | Variable | *(Client ID of `maokami-pl-textbook`)* | Identifies the shared GitHub App for `maintenance-dispatch` and `lab-sync` draft PR creation |
 | `TEXTBOOK_APP_PRIVATE_KEY` | Secret | *(PEM key of `maokami-pl-textbook`)* | Mints short-lived installation tokens scoped to `Maokami/pl-semantics-labs` |
 | `GH_AW_DEFAULT_MAX_DAILY_AI_CREDITS` | Variable | `150` | Repository-wide daily `gh-aw` AI credit budget cap (`1 credit = $0.01`, `150 = $1.50/day`) |
 | `LABS_AI_MODE` | Variable | `auto` (or `manual` to pause AI) | Global kill switch checked by `audit_capacity.py`, `maintenance-dispatch.yml`, and `automation_reconcile.py` |
-| `RECONCILE_DRY_RUN` | Variable | `true` | Keeps `automation_reconcile.py` in preview mode during Phase 2 pilot |
+| `RECONCILE_DRY_RUN` | Variable | `true` | Keeps `automation_reconcile.py` in preview mode during week-1 Phase 3 scheduled observation |
 | `MAINTENANCE_ISSUE_NUMBER` | Variable | `<issue number>` | Pins the trusted `[maintenance] Repository status` issue number (optional if uniquely titled) |
 
 Example CLI configuration (run by repository owner after Phase 1B merges):
@@ -146,27 +146,40 @@ all schedules remain commented out:
   - Run with `session=99` and verify fast `pre_activation` failure before `agent` (`$0`), without poisoning subsequent valid runs via the 24-hour failure hold.
 - [ ] **5. `maintenance-triage` pilot (`staged: true`)**:
   - Run `gh workflow run maintenance-triage.lock.yml --repo Maokami/pl-semantics-labs -f force=false`.
-  - Verify `pre_activation` collects queue snapshot and `agent` produces 1 staged `update-issue` proposal containing `<!-- maintenance-snapshot: <sha256> -->` and the `#maintenance-snapshot-<sha256>` link, without mutating the issue.
+  - Verify `pre_activation` collects queue snapshot and `agent` produces 1 staged `update-issue` proposal containing the `#maintenance-snapshot-<sha256>` link marker (`gh-aw v1.2.2` strips HTML comments during prompt rendering, so prompts rely solely on non-HTML markers), without mutating the issue.
 - [ ] **6. `lab-sync` pilot (`staged: true`)**:
   - Run `gh workflow run lab-sync.lock.yml --repo Maokami/pl-semantics-labs -f scope=upstream-files -f force=false`.
   - Verify pre-step writes `/tmp/gh-aw/sync-context/drift-report.{json,md}`, `agent` reads local context without `WebFetch`, and produces either `noop` (if no drift) or a staged draft PR patch confined strictly to `allowed-files`.
 
-## 5. Phase 3 Activation (After Owner Sign-Off)
+## 5. Phase 3 Activation Status
 
-Only after Phase 2 pilot observations are reviewed and approved:
+Phase 2 manual pilot verification passed 6/6 scenarios on `main` (`a2d0f6e0`) with owner sign-off,
+and Phase 3 activation applies the following configuration:
 
-1. Uncomment the `# Phase 3 activation` triggers in `upstream-drift.yml`, `maintenance-status.yml`,
-   `lab-audit.md`, and `maintenance-triage.md` as approved (`lab-sync.md` stays manual-only).
-2. Decide per agentic workflow whether to keep `staged: true` or switch to `staged: false`:
-   - For `lab-sync.md`, uncomment `create-pull-request.github-app` when switching `staged: false`.
-   - For `maintenance-triage.md`, verify `safe-outputs.update-issue` keeps
-     `title-prefix: "[maintenance] "` (or pins `target` to the dashboard issue number) and the
-     prompt specifies `operation: "replace"` before switching `staged: false`.
-3. Recompile with `gh aw compile --strict --no-check-update` (`gh-aw v1.2.2`) and run:
+1. **Scheduled & event triggers enabled (4 workflows; `lab-sync` stays manual-only)**:
+   - `upstream-drift.yml`: weekly `schedule` (`23 1 * * 1`) + `workflow_dispatch`.
+   - `maintenance-status.yml`: hourly `schedule` (`43 * * * *`), `issues`, `issue_comment`, and `workflow_dispatch`.
+   - `lab-audit.md`: biweekly `schedule` (`17 2 1,16 * *`) + `workflow_dispatch`.
+   - `maintenance-triage.md`: daily `schedule` (`17 1 * * *`), `issues`, `issue_comment`, and `workflow_dispatch`.
+   - `lab-sync.md`: remains `workflow_dispatch` manual-only with no `schedule`.
+2. **Live `safe-outputs` (`staged: false`) and `lab-sync` GitHub App token**:
+   - `lab-audit.md`, `maintenance-triage.md`, and `lab-sync.md` set `safe-outputs.staged: false`.
+   - `lab-sync.md` enables `safe-outputs.create-pull-request.github-app` (`TEXTBOOK_APP_CLIENT_ID` /
+     `TEXTBOOK_APP_PRIVATE_KEY` with `ignore-if-missing: true`) so draft PRs are opened via the
+     shared `maokami-pl-textbook` App inside the isolated `safe_outputs` job (never exposed to `agent`).
+   - `maintenance-triage.md` retains `title-prefix: "[maintenance] "` and `operation: "replace"`.
+3. **Non-HTML deduplication markers (`gh-aw v1.2.2` prompt rendering)**:
+   - Because `gh-aw v1.2.2` strips HTML comments (`<!-- ... -->`) when rendering prompts, `lab-audit.md`
+     and `maintenance-triage.md` instruct only the surviving non-HTML markers
+     (``Audit key: `<sha256>` `` and `#maintenance-snapshot-<sha256>`), which `tools/audit_intake.py`
+     and `tools/maintenance_intake.py` already match for duplicate suppression.
+4. **Reconciliation dry-run retention (`RECONCILE_DRY_RUN=true`)**:
+   - Keep `RECONCILE_DRY_RUN=true` during the first week of scheduled runs to observe hourly
+     `maintenance-status` and reconciliation previews before switching to `false` in a separate step.
+5. **Recompilation & verification gate**:
    ```sh
+   gh aw compile --strict --no-check-update
    python3 tools/check_workflow_locks.py
    python3 tools/check_workflow_policy.py
    python3 -m unittest discover -s tests -v
    ```
-4. Set `RECONCILE_DRY_RUN=false` only when ready for automatic 1-time infrastructure startup reruns.
-5. Record the activation commit and observe the first scheduled run of each enabled workflow.
