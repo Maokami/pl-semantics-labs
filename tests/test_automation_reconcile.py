@@ -188,6 +188,123 @@ class AutomationReconcileTests(unittest.TestCase):
         )
         self.assertEqual(actions, [])
 
+    def test_paginates_run_history_for_max_requests_cap(self):
+        import automation_reconcile as ar
+
+        page1_runs = [_run(9000, run_attempt=1)] + [
+            _run(9000 - i, conclusion="success", run_attempt=1) for i in range(1, 100)
+        ]
+        page2_runs = [
+            _run(8003, conclusion="success", run_attempt=2),
+            _run(8002, conclusion="success", run_attempt=2),
+            _run(8001, conclusion="success", run_attempt=2),
+        ]
+        seen_paths: list[str] = []
+
+        def fake_get(path: str):
+            seen_paths.append(path)
+            if "lab-audit.lock.yml/runs" in path:
+                if path.endswith("&page=2"):
+                    return {"workflow_runs": page2_runs}
+                return {"workflow_runs": page1_runs}
+            if "/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        actions = ar.plan_reruns(
+            HEAD,
+            NOW,
+            env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+            api_get=fake_get,
+        )
+        self.assertEqual(actions, [])
+        self.assertTrue(
+            any("lab-audit.lock.yml/runs" in p and "per_page=100" in p and "page=2" in p for p in seen_paths),
+            seen_paths,
+        )
+
+    def test_pagination_stops_on_empty_page_deduplicates_and_caps_pages(self):
+        import automation_reconcile as ar
+
+        # Case 1: Page 1 has 100 runs (last shifted to page 2 too), page 2 has only the duplicate
+        # and 1 prior rerun -> duplicate must not double-count, so 2 total prior reruns leaves budget 1.
+        shifted = _run(9101, conclusion="success", run_attempt=2)
+        page1 = [_run(9200, run_attempt=1)] + [
+            _run(9200 - i, conclusion="success", run_attempt=1) for i in range(1, 99)
+        ] + [shifted]
+        page2 = [shifted, _run(9100, conclusion="success", run_attempt=2)]
+
+        def fake_get_shifted(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                if path.endswith("&page=2"):
+                    return {"workflow_runs": page2}
+                return {"workflow_runs": page1}
+            if "/runs/9200/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        actions = ar.plan_reruns(
+            HEAD,
+            NOW,
+            env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+            api_get=fake_get_shifted,
+        )
+        self.assertEqual(actions, [("rerun", 9200, "lab-audit.lock.yml")])
+
+        # Case 2: Exact 100 runs on page 1 followed by empty page 2 terminates cleanly.
+        empty_pages_seen: list[str] = []
+
+        def fake_get_empty_p2(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                empty_pages_seen.append(path)
+                if path.endswith("&page=2"):
+                    return {"workflow_runs": []}
+                return {
+                    "workflow_runs": [_run(9300, run_attempt=1)]
+                    + [_run(9300 - i, conclusion="success", run_attempt=1) for i in range(1, 100)]
+                }
+            if "/runs/9300/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        self.assertEqual(
+            ar.plan_reruns(
+                HEAD,
+                NOW,
+                env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+                api_get=fake_get_empty_p2,
+            ),
+            [("rerun", 9300, "lab-audit.lock.yml")],
+        )
+        self.assertEqual(len(empty_pages_seen), 2)
+
+        # Case 3: Safety cap stops after MAX_RUN_PAGES (10) even if every page returns 100 runs.
+        capped_pages: list[str] = []
+
+        def fake_get_infinite(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                capped_pages.append(path)
+                page_num = int(path.rsplit("page=", 1)[1])
+                base_id = 100000 - page_num * 100
+                return {
+                    "workflow_runs": [
+                        _run(base_id - i, conclusion="success", run_attempt=1)
+                        for i in range(100)
+                    ]
+                }
+            return {"workflow_runs": []}
+
+        self.assertEqual(
+            ar.plan_reruns(
+                HEAD,
+                NOW,
+                env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+                api_get=fake_get_infinite,
+            ),
+            [],
+        )
+        self.assertEqual(len(capped_pages), 10)
+
     def test_enforces_cross_workflow_max_requests_cap_on_same_sha(self):
         import automation_reconcile as ar
 

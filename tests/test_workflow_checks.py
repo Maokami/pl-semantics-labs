@@ -633,6 +633,37 @@ class WorkflowPolicyTests(unittest.TestCase):
                     errors = cwp.check_repository(root)
                     self.assertTrue(errors, f"Expected policy error for probe {label}: {entry!r}")
 
+    def test_rejects_first_segment_wildcard_unlisted_filenames_and_backslash_paths(self):
+        import check_workflow_policy as cwp
+
+        cases = [
+            ("dot-git wildcard unlisted workflow", ".git*/workflows/backdoor.yml"),
+            ("tools wildcard unlisted script", "t*s/backdoor.py"),
+            ("bracket tools unlisted script", "[t]ools/backdoor.py"),
+            ("backslash allowlisted filename", r"tools\readings.py"),
+            ("double-star bracket tools unlisted", "**/[t]ools/backdoor.py"),
+            ("double-star dot-git wildcard unlisted", "**/.git*/workflows/backdoor.yml"),
+        ]
+        for label, entry in cases:
+            with self.subTest(case=label, entry=entry):
+                safe_out = (
+                    "safe-outputs:\n"
+                    "  staged: true\n"
+                    "  create-pull-request:\n"
+                    "    draft: true\n"
+                    "    max: 1\n"
+                    f"    allowed-files:\n      - '{entry}'\n"
+                )
+                content = _valid_agentic_md().replace(
+                    "safe-outputs:\n  staged: true\n  noop:\n    report-as-issue: false\n",
+                    safe_out,
+                )
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"lab-sync.md": content})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(errors, f"Expected policy error for {label}: {entry!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

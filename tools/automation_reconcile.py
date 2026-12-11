@@ -23,6 +23,8 @@ from check_upstream_drift import TRUSTED_ISSUE_BOTS, gh_api_call
 REPO = "Maokami/pl-semantics-labs"
 BASE = "main"
 MAX_REQUESTS = 3
+RUNS_PER_PAGE = 100
+MAX_RUN_PAGES = 10
 INFRA_RERUN_WINDOW = timedelta(hours=6)
 TRUSTED_WAKEUP_EVENTS = frozenset({"schedule", "workflow_dispatch"})
 AUTOMATED_EVENTS = frozenset({"push", "schedule", "issues", "issue_comment", "workflow_run"})
@@ -99,6 +101,36 @@ def _prior_reruns_for_sha(runs: list[dict[str, Any]], head_sha: str) -> int:
     )
 
 
+def _list_workflow_runs(
+    workflow: str,
+    *,
+    api_get: Callable[[str], Any],
+    repo: str,
+    per_page: int = RUNS_PER_PAGE,
+    max_pages: int = MAX_RUN_PAGES,
+) -> list[dict[str, Any]]:
+    """Fetch paginated main-branch workflow runs up to max_pages."""
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[Any] = set()
+    for page in range(1, max_pages + 1):
+        payload = api_get(
+            f"repos/{repo}/actions/workflows/{workflow}/runs"
+            f"?branch={BASE}&per_page={per_page}&page={page}"
+        )
+        raw_runs = payload.get("workflow_runs") or []
+        if not raw_runs:
+            break
+        for run in raw_runs:
+            run_id = run.get("id")
+            if run_id in seen_ids:
+                continue
+            seen_ids.add(run_id)
+            collected.append(run)
+        if len(raw_runs) < per_page:
+            break
+    return collected
+
+
 def plan_reruns(
     head_sha: str,
     now: datetime,
@@ -122,10 +154,8 @@ def plan_reruns(
     total_prior = 0
     for workflow in workflows:
         with isolate(workflow, error_list, summary_path=summary_path):
-            payload = api_get(
-                f"repos/{repo}/actions/workflows/{workflow}/runs?branch={BASE}&per_page=30"
-            )
-            runs = _same_repo_main_runs(payload.get("workflow_runs") or [], repo)
+            raw_runs = _list_workflow_runs(workflow, api_get=api_get, repo=repo)
+            runs = _same_repo_main_runs(raw_runs, repo)
             runs_by_workflow[workflow] = runs
             total_prior += _prior_reruns_for_sha(runs, head_sha)
 
