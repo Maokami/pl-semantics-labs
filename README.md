@@ -1,14 +1,14 @@
 # PL Semantics Labs
 
 Start with the integer result of an expression, then build the tree that justifies it.
-These Lean 4 labs accompany [Programming Languages](https://pl-semantics-textbook.moonlitwhale2.chatgpt.site/).
-Each exercise uses the IMP language of the book. No additional Lean libraries are required.
+These Lean 4 labs accompany Chapters 1–3 of [Programming Languages](https://maokami.github.io/programming-languages/) ([Korean edition / 한국어판](https://maokami.github.io/programming-languages/ko/)).
+Each session formalizes core IMP proofs from the textbook in Lean 4 using the book’s shared IMP declarations; no additional Lean libraries are required.
 
 | Session | Question | Read | Work | Compare afterward |
 | --- | --- | --- | --- | --- |
-| 01 | Which two rules justify the value of `x + 4`? | [Evaluation judgments](https://pl-semantics-textbook.moonlitwhale2.chatgpt.site/chapter-01/#ch01-s4) | [Exercise 01](Exercises/Session01.lean) | [Solution 01](Solutions/Session01.lean) |
-| 02 | Which state does the second assignment read? | [Sequencing](https://pl-semantics-textbook.moonlitwhale2.chatgpt.site/chapter-02/#ch02-s3) | [Exercise 02](Exercises/Session02.lean) | [Solution 02](Solutions/Session02.lean) |
-| 03 | Why must the intermediate states agree? | [Comparing two derivations](https://pl-semantics-textbook.moonlitwhale2.chatgpt.site/chapter-03/#ch03-s2) | [Exercise 03](Exercises/Session03.lean) | [Solution 03](Solutions/Session03.lean) |
+| 01 | Which two rules justify the value of `x + 4`? | [§1.3 Evaluation judgments](https://maokami.github.io/programming-languages/chapter-01/#ch01-s4) | [Exercise 01](Exercises/Session01.lean) | [Solution 01](Solutions/Session01.lean) |
+| 02 | Which state does the second assignment read? | [§2.3 Sequencing](https://maokami.github.io/programming-languages/chapter-02/#ch02-s3) | [Exercise 02](Exercises/Session02.lean) | [Solution 02](Solutions/Session02.lean) |
+| 03 | Why must the intermediate states agree? | [§3.4 Determinacy](https://maokami.github.io/programming-languages/chapter-03/#ch03-s2) | [Exercise 03](Exercises/Session03.lean) | [Solution 03](Solutions/Session03.lean) |
 
 ## Open the project in a browser
 

@@ -17,7 +17,7 @@ class Anchors(HTMLParser):
 readme = Path("README.md").read_text()
 for sheet in sorted(Path("Exercises").glob("Session*.lean")):
     session = sheet.stem[-2:]
-    pattern = rf"https://pl-semantics-textbook\.moonlitwhale2\.chatgpt\.site/chapter-{session}/#(ch{session}-s\d+)"
+    pattern = rf"https://maokami\.github\.io/programming-languages/chapter-{session}/#(ch{session}-[a-z0-9-]+)"
     match = re.search(pattern, readme)
     if not match or str(sheet) not in readme:
         raise SystemExit(f"Missing reading or sheet link for {sheet}")

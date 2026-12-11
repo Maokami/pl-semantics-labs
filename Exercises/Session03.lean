@@ -2,7 +2,7 @@ import PLBook.IMP.Language
 
 /-! # Lab 03 · Why two executions agree
 
-Read Theorem 3.2. Suppose `c; d` has two terminating executions from the same state.
+Read Lemma 3.4 and Theorem 3.7. Suppose `c; d` has two terminating executions from the same state.
 Draw both trees. Give the intermediate state of each tree a different name.
 On paper, connect the two subderivations you would compare first.
 -/
@@ -14,7 +14,7 @@ example (h : cexec σ .SKIP τ) : τ = σ := by
   cases h
   rfl
 
-/-- 1. Warm-up. Which execution rule can have an assignment as its conclusion? -/
+/-- 1. Warm-up (Lemma 3.4). Which execution rule can have an assignment as its conclusion? -/
 theorem assignmentResult (h : cexec σ (.ASSIGN x e) τ) :
     τ = update x (aeval σ e) σ := by
   sorry

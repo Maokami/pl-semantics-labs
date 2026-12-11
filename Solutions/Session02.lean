@@ -2,7 +2,7 @@ import PLBook.IMP.Language
 
 /-! # Lab 02 · Two assignments and an intermediate state
 
-Read §2.2 and Proposition 2.2. The program is `x := 1; y := x + 3`.
+Read §§2.2–2.3 and Lemma 2.6. The program is `x := 1; y := x + 3`.
 Predict the value of each variable before, between and after the assignments.
 -/
 namespace Lab02

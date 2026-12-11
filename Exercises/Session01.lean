@@ -2,7 +2,7 @@ import Labs.Evaluation
 
 /-! # Lab 01 · Arithmetic expressions
 
-Read §§1.2 and 1.4. Put your cursor after a command to see its output or proof goals
+Read §§1.2–1.4. Put your cursor after a command to see its output or proof goals
 in the Lean infoview. Replace each exercise hole with a proof step.
 -/
 namespace Lab01
@@ -38,5 +38,5 @@ theorem plusTwo : Evaluates σ (.PLUS (.VAR "x") (.CONST 2)) 5 := by
   sorry
 
 -- Discuss: if the lookup and literal premises are reversed, which expression does the
--- new derivation describe? What must Theorem 1.3 establish beyond these examples?
+-- new derivation describe? What must Theorem 1.7 establish beyond these examples?
 end Lab01
