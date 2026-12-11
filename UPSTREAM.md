@@ -1,13 +1,17 @@
 # Source provenance
 
 The language and the Lean toolchain are verbatim snapshots of textbook commit
-`3b590bc1052595db9cfdbe6a406c7717d5d0f548`. The original path of
-`PLBook/IMP/Language.lean` is `verso/PLBook/IMP/Language.lean`. Its header credits
-Wojciech Różowski’s Lean port of Leroy’s IMP. Its accompanying
+`3b590bc1052595db9cfdbe6a406c7717d5d0f548` from
+[Maokami/programming-languages](https://github.com/Maokami/programming-languages).
+The original path of `PLBook/IMP/Language.lean` is `verso/PLBook/IMP/Language.lean`.
+Its header credits Wojciech Różowski’s Lean port of Leroy’s IMP. Its accompanying
 [LGPL 2.1 text](PLBook/IMP/LICENSE.md) is included verbatim.
 `Labs/Evaluation.lean` takes the import, namespace and inductive declaration
 `Evaluates` from `verso/PLBook/IMP/Arithmetic.lean`, ending before `occurs`.
-[Textbook Lean sources](https://pl-semantics-textbook.moonlitwhale2.chatgpt.site/lean/) ·
+All four pinned files remain byte-for-byte identical (matching `tools/upstream.sha256`)
+on upstream `main` as of `f00578c1a23cbbdb5cf917c20bcc89fdb0daa2ba`.
+[Textbook repository](https://github.com/Maokami/programming-languages) ·
+[Textbook Lean sources](https://maokami.github.io/programming-languages/lean/) ·
 [Leroy port](https://github.com/leanprover/LeroyCompilerVerificationCourse/tree/a2730e7f9228b9d7ecf4510f1f8652f2cae7ba01)
 
 To update, compare these files with the new textbook revision, copy the language,
