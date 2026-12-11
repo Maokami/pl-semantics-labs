@@ -1,0 +1,264 @@
+"""Gate lab-audit execution on kill switch, credentials, failure hold, and daily cap."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import subprocess
+from typing import Any, Callable, Mapping
+
+REPO = "Maokami/pl-semantics-labs"
+WORKFLOW_FILE = "lab-audit.lock.yml"
+FAILURE_HOLD_WINDOW = timedelta(hours=24)
+DAILY_HISTORY_LOOKBACK = timedelta(days=1)
+DEFAULT_DAILY_AUTOMATIC_LIMIT = 2
+CLAUDE_EXECUTION_STEP = "Execute Claude Code CLI"
+HISTORY_UNAVAILABLE = (
+    "Actions run history is unavailable. "
+    "Check GitHub status, API rate limits, and actions:read access."
+)
+
+
+def actions_timestamp(value: str) -> datetime:
+    """Parse an ISO-8601 GitHub Actions UTC timestamp."""
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def gh_api_get(path: str) -> Any:
+    """Read a JSON payload from GitHub REST API via gh cli."""
+    output = subprocess.check_output(["gh", "api", path], text=True)
+    return json.loads(output)
+
+
+def human_actor(actor: str) -> bool:
+    """Return True for a non-empty non-bot GitHub actor login."""
+    return bool(actor) and not actor.endswith("[bot]")
+
+
+def human_dispatch(event: str | None, actor: str) -> bool:
+    """Return True when triggered manually by a human via workflow_dispatch."""
+    return event == "workflow_dispatch" and human_actor(actor)
+
+
+def infra_start_failure(
+    run_id: int,
+    *,
+    read: Callable[[str], Any] = gh_api_get,
+    repo: str = REPO,
+) -> bool:
+    """Return True if a failed run failed only in container/runner startup steps."""
+    jobs = read(f"repos/{repo}/actions/runs/{int(run_id)}/jobs?per_page=100")["jobs"]
+    failures = [
+        (job["name"], step["name"])
+        for job in jobs
+        if job.get("conclusion") == "failure"
+        for step in job.get("steps", [])
+        if step.get("conclusion") == "failure"
+    ]
+    startup_steps = {
+        ("agent", "Download container images"),
+        ("agent", "Set up job"),
+    }
+    return (
+        any(failure in startup_steps for failure in failures)
+        and all(
+            failure in startup_steps or failure == ("conclusion", "Handle agent failure")
+            for failure in failures
+        )
+        and all(
+            job["name"] in {"agent", "conclusion"}
+            for job in jobs
+            if job.get("conclusion") == "failure"
+        )
+    )
+
+
+def recent_failure_hold(
+    head_sha: str,
+    now: datetime,
+    *,
+    read: Callable[[str], Any] = gh_api_get,
+    repo: str = REPO,
+) -> tuple[dict[str, Any], datetime] | None:
+    """Return (failed_run, hold_until) if head_sha failed non-infra within 24 hours."""
+    since = now - FAILURE_HOLD_WINDOW
+    page = 1
+    while True:
+        payload = read(
+            f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=50&page={page}"
+        )
+        runs = payload["workflow_runs"]
+        for run in runs:
+            created = actions_timestamp(run["created_at"])
+            if created < since:
+                return None
+            if (
+                run.get("conclusion") == "failure"
+                and run.get("head_sha") == head_sha
+                and not infra_start_failure(int(run["id"]), read=read, repo=repo)
+            ):
+                return run, created + FAILURE_HOLD_WINDOW
+        if len(runs) < 50:
+            return None
+        page += 1
+
+
+def _count_automatic_agent_attempts_today(
+    run: dict[str, Any],
+    midnight: datetime,
+    *,
+    read: Callable[[str], Any],
+    repo: str,
+) -> int:
+    run_id = int(run["id"])
+    last_attempt = int(run.get("run_attempt", 1))
+    completed_attempts = last_attempt if run.get("status") == "completed" else last_attempt - 1
+    count = 0
+    for attempt in range(1, completed_attempts + 1):
+        if attempt == 1:
+            actor_login = (run.get("actor") or {}).get("login", "")
+            if human_dispatch(run.get("event"), actor_login):
+                continue
+            jobs_path = f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
+        else:
+            attempt_record = read(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
+            actor_login = (attempt_record.get("triggering_actor") or {}).get("login", "")
+            if human_actor(actor_login):
+                continue
+            jobs_path = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
+
+        jobs = read(jobs_path)["jobs"]
+        executed_today = any(
+            step.get("name") == CLAUDE_EXECUTION_STEP
+            and step.get("conclusion") != "skipped"
+            and step.get("started_at")
+            and actions_timestamp(step["started_at"]) >= midnight
+            for job in jobs
+            if job.get("name") == "agent"
+            for step in job.get("steps", [])
+        )
+        if executed_today:
+            count += 1
+    return count
+
+
+def daily_limit_reached(
+    midnight: datetime,
+    limit: int,
+    *,
+    read: Callable[[str], Any] = gh_api_get,
+    repo: str = REPO,
+) -> bool:
+    """Return True if UTC automatic agent runs have reached limit since midnight."""
+    oldest = midnight - DAILY_HISTORY_LOOKBACK
+    seen_runs: set[int] = set()
+    count = 0
+    page = 1
+    while True:
+        payload = read(
+            f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=50&page={page}"
+        )
+        runs = payload["workflow_runs"]
+        reached_oldest = False
+        for run in runs:
+            if actions_timestamp(run["created_at"]) < oldest:
+                reached_oldest = True
+                break
+            updated = run.get("updated_at") or run["created_at"]
+            if actions_timestamp(updated) < midnight:
+                continue
+            run_id = int(run["id"])
+            if run_id in seen_runs:
+                continue
+            seen_runs.add(run_id)
+            count += _count_automatic_agent_attempts_today(
+                run, midnight, read=read, repo=repo
+            )
+            if count >= limit:
+                return True
+        if reached_oldest or len(runs) < 50:
+            return False
+        page += 1
+
+
+def hold_reason(
+    env: Mapping[str, str],
+    now: datetime,
+    *,
+    read: Callable[[str], Any] = gh_api_get,
+    repo: str = REPO,
+) -> str | None:
+    """Return a human-readable hold reason, or None if the audit may proceed."""
+    mode = (env.get("LABS_AI_MODE") or "auto").strip()
+    if mode != "auto":
+        return f"LABS_AI_MODE={mode}. AI audit is paused; run manual checks instead."
+
+    if env.get("HAS_KEY") != "true":
+        return "ANTHROPIC_API_KEY is not configured; skipping AI audit."
+
+    force = env.get("AUDIT_FORCE", "").strip().lower() == "true"
+    if force:
+        return None
+
+    head_sha = env.get("GITHUB_SHA", "")
+    is_manual_dispatch = human_dispatch(
+        env.get("GITHUB_EVENT_NAME"),
+        env.get("GITHUB_ACTOR", ""),
+    )
+    raw_limit = env.get("AUDIT_DAILY_LIMIT", "").strip()
+    daily_limit = int(raw_limit) if raw_limit.isdigit() else DEFAULT_DAILY_AUTOMATIC_LIMIT
+
+    try:
+        if head_sha:
+            failure = recent_failure_hold(head_sha, now, read=read, repo=repo)
+            if failure is not None:
+                run, _ = failure
+                return (
+                    "Lab reading audit failed on this revision during the past 24 hours "
+                    f"({run.get('html_url', run.get('id'))}). Set force=true to override."
+                )
+
+        if not is_manual_dispatch and daily_limit > 0:
+            midnight = now.astimezone(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            if daily_limit_reached(midnight, daily_limit, read=read, repo=repo):
+                return (
+                    f"UTC daily automatic run limit ({daily_limit}) reached. "
+                    "Automatic audits resume after 00:00 UTC."
+                )
+    except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
+        return HISTORY_UNAVAILABLE
+
+    return None
+
+
+def main() -> None:
+    repo = os.environ.get("GITHUB_REPOSITORY", REPO)
+    reason = hold_reason(os.environ, datetime.now(timezone.utc), repo=repo)
+    ready = reason is None
+
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with Path(output_path).open("a", encoding="utf-8") as handle:
+            handle.write(f"ready={'true' if ready else 'false'}\n")
+            if reason:
+                handle.write(f"hold_reason={reason}\n")
+
+    if reason:
+        print(reason)
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with Path(summary_path).open("a", encoding="utf-8") as handle:
+                handle.write(
+                    f"**Audit held ($0 AI cost)** · {reason}\n\n"
+                    "Deterministic workbook checks (`lake build`, `tools/starters.py`, "
+                    "`tools/check_labs.py`, `tools/readings.py`, `tools/check_upstream_drift.py`) "
+                    "remain available without AI capacity.\n"
+                )
+
+
+if __name__ == "__main__":
+    main()
