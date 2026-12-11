@@ -1,0 +1,14 @@
+name: PR activity
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, ready_for_review, converted_to_draft, synchronize, closed]
+permissions: {}
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # Unprivileged wake-up signal only. Consumers re-resolve the PR from the
+      # GitHub API (tools/pr_event.py) and never read files or outputs here.
+      - run: echo "PR activity"
