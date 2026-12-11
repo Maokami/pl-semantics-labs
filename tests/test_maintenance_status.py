@@ -317,6 +317,136 @@ class MaintenanceStatusTests(unittest.TestCase):
                 ms.main(["--dry-run"])
             self.assertIn("Maintenance status sync result: `dry_run`", summary.read_text(encoding="utf-8"))
 
+    def test_issue_category_classifies_aw_agentic_workflows_and_bot_issues_as_automation(self):
+        import maintenance_status as ms
+
+        aw_issue = {
+            "number": 6,
+            "title": "[aw] Lab reading audit: engine driver crashed",
+            "state": "open",
+            "labels": [{"name": "agentic-workflows"}],
+            "user": {"login": "github-actions[bot]", "type": "Bot"},
+            "author_association": "NONE",
+        }
+        labeled_issue = {
+            "number": 7,
+            "title": "Workflow diagnostics",
+            "state": "open",
+            "labels": [{"name": "agentic-workflows"}],
+            "user": {"login": "Maokami", "type": "User"},
+            "author_association": "OWNER",
+        }
+        bot_generic_issue = {
+            "number": 8,
+            "title": "Scheduled failure summary",
+            "state": "open",
+            "labels": [],
+            "user": {"login": "maokami-pl-textbook[bot]", "type": "Bot"},
+            "author_association": "NONE",
+        }
+        learner_issue = {
+            "number": 9,
+            "title": "Question on Session 03",
+            "state": "open",
+            "labels": [],
+            "user": {"login": "Maokami", "type": "User"},
+            "author_association": "OWNER",
+        }
+        aw_prefix_only_issue = {
+            "number": 10,
+            "title": "[aw] Human-filed automation notice",
+            "state": "open",
+            "labels": [],
+            "user": {"login": "Maokami", "type": "User"},
+            "author_association": "OWNER",
+        }
+        api_call, _ = _sample_api(
+            issues=[aw_issue, labeled_issue, bot_generic_issue, learner_issue, aw_prefix_only_issue]
+        )
+        snap = ms.collect_snapshot(REPO, api_call=api_call)
+        categories = {item["number"]: item["category"] for item in snap["issues"]}
+        self.assertEqual(
+            categories,
+            {
+                6: "automation",
+                7: "automation",
+                8: "automation",
+                9: "learner",
+                10: "automation",
+            },
+        )
+
+    def test_sync_status_paginates_dashboard_comments_beyond_100(self):
+        import maintenance_status as ms
+
+        board = {
+            "number": 20,
+            "title": "[maintenance] Repository status",
+            "state": "open",
+            "user": {"login": "Maokami"},
+            "author_association": "OWNER",
+        }
+        page1_comments = [
+            {
+                "id": i,
+                "user": {"login": "Maokami"},
+                "author_association": "OWNER",
+                "body": f"Human comment {i}",
+            }
+            for i in range(1, 101)
+        ]
+        page2_bot_comment = {
+            "id": 999,
+            "user": {"login": "github-actions[bot]"},
+            "author_association": "NONE",
+            "body": f"{ms.MARKER}\n<!-- maintenance-live-snapshot: {'0' * 64} -->\nstale",
+        }
+        calls: list[tuple[str, str, object]] = []
+
+        def paginated_api(method: str, path: str, payload=None):
+            calls.append((method, path, payload))
+            if method == "GET":
+                if path.startswith(f"repos/{REPO}/pulls?state=open"):
+                    return []
+                if path.startswith(f"repos/{REPO}/issues?state=open"):
+                    return [board] if "page=2" not in path else []
+                if path.startswith(f"repos/{REPO}/issues/20/comments"):
+                    if "page=2" in path:
+                        return [page2_bot_comment]
+                    return page1_comments
+                if "/actions/workflows/" in path:
+                    return {"workflow_runs": []}
+            if method == "PATCH":
+                return {"id": 999}
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        action, _ = ms.sync_status(repo=REPO, dry_run=False, now=NOW, api_call=paginated_api)
+        self.assertEqual(action, "updated")
+        self.assertTrue(any(m == "PATCH" and "/issues/comments/999" in p for m, p, _ in calls))
+        self.assertFalse(any(m == "POST" for m, _, _ in calls))
+
+        # Exact 100-item page followed by empty page 2 terminates cleanly and creates comment
+        calls_exact: list[tuple[str, str, object]] = []
+
+        def exact_100_api(method: str, path: str, payload=None):
+            calls_exact.append((method, path, payload))
+            if method == "GET":
+                if path.startswith(f"repos/{REPO}/pulls?state=open"):
+                    return []
+                if path.startswith(f"repos/{REPO}/issues?state=open"):
+                    return [board]
+                if path.startswith(f"repos/{REPO}/issues/20/comments"):
+                    return [] if "page=2" in path else page1_comments
+                if "/actions/workflows/" in path:
+                    return {"workflow_runs": []}
+            if method == "POST":
+                return {"id": 1000}
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        action_exact, _ = ms.sync_status(repo=REPO, dry_run=False, now=NOW, api_call=exact_100_api)
+        self.assertEqual(action_exact, "created")
+        self.assertTrue(any("page=2" in p for _, p, _ in calls_exact))
+
 
 if __name__ == "__main__":
     unittest.main()

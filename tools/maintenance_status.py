@@ -23,6 +23,7 @@ REPO = "Maokami/pl-semantics-labs"
 DASHBOARD_TITLE = "[maintenance] Repository status"
 MARKER = "<!-- maintenance-live-status -->"
 SNAPSHOT_MARKER_TEMPLATE = "<!-- maintenance-live-snapshot: {digest} -->"
+PAGE_SIZE = 100
 TRACKED_WORKFLOWS: tuple[tuple[str, str], ...] = (
     ("checks.yml", "Workbook checks"),
     ("upstream-drift.yml", "Upstream textbook drift"),
@@ -51,12 +52,48 @@ def snapshot_digest(data: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _issue_category(title: str) -> str:
+def get_paginated(
+    path: str,
+    api_call: Callable[..., Any],
+    *,
+    per_page: int = PAGE_SIZE,
+) -> list[Any]:
+    """Fetch all pages of a GitHub REST list endpoint until an empty or short page."""
+    sep = "&" if "?" in path else "?"
+    items: list[Any] = []
+    page = 1
+    while True:
+        chunk = api_call("GET", f"{path}{sep}per_page={per_page}&page={page}")
+        if not isinstance(chunk, list) or not chunk:
+            break
+        items.extend(chunk)
+        if len(chunk) < per_page:
+            break
+        page += 1
+    return items
+
+
+def _issue_category(
+    title: str,
+    *,
+    labels: list[str] | tuple[str, ...] = (),
+    issue: dict[str, Any] | None = None,
+) -> str:
     lowered = title.lower()
     if lowered.startswith("[upstream drift]"):
         return "upstream_drift"
     if lowered.startswith("[lab audit]"):
         return "lab_audit"
+    if lowered.startswith("[aw]"):
+        return "automation"
+    if any(lbl.lower() == "agentic-workflows" for lbl in labels):
+        return "automation"
+    if issue is not None:
+        user = issue.get("user") or {}
+        login = str(user.get("login") or "")
+        user_type = str(user.get("type") or "")
+        if user_type == "Bot" or login.endswith("[bot]"):
+            return "automation"
     return "learner"
 
 
@@ -94,7 +131,7 @@ def resolve_dashboard_issue(
             )
         return board
 
-    open_issues = api_call("GET", f"repos/{repo}/issues?state=open&per_page=100")
+    open_issues = get_paginated(f"repos/{repo}/issues?state=open", api_call)
     for issue in open_issues:
         if (
             isinstance(issue, dict)
@@ -174,7 +211,7 @@ def collect_snapshot(
     api_call: Callable[..., Any] = gh_api_call,
 ) -> dict[str, Any]:
     """Collect factual repository state from GitHub REST API without AI calls."""
-    open_prs_raw = api_call("GET", f"repos/{repo}/pulls?state=open&per_page=100")
+    open_prs_raw = get_paginated(f"repos/{repo}/pulls?state=open", api_call)
     prs: list[dict[str, Any]] = []
     for pr in open_prs_raw:
         number = int(pr["number"])
@@ -194,7 +231,7 @@ def collect_snapshot(
             }
         )
 
-    open_issues_raw = api_call("GET", f"repos/{repo}/issues?state=open&per_page=100")
+    open_issues_raw = get_paginated(f"repos/{repo}/issues?state=open", api_call)
     issues: list[dict[str, Any]] = []
     for issue in open_issues_raw:
         if not isinstance(issue, dict) or not is_trusted_issue(issue):
@@ -203,16 +240,17 @@ def collect_snapshot(
         if dashboard_number is not None and number == dashboard_number:
             continue
         title = str(issue.get("title") or "")
+        labels = sorted(
+            str(label.get("name"))
+            for label in issue.get("labels") or []
+            if isinstance(label, dict) and label.get("name")
+        )
         issues.append(
             {
                 "number": number,
                 "title": title,
-                "category": _issue_category(title),
-                "labels": sorted(
-                    str(label.get("name"))
-                    for label in issue.get("labels") or []
-                    if isinstance(label, dict) and label.get("name")
-                ),
+                "category": _issue_category(title, labels=labels, issue=issue),
+                "labels": labels,
             }
         )
 
@@ -346,7 +384,7 @@ def sync_status(
     if board.get("state") != "open":
         return "dashboard_closed", body
 
-    comments = api_call("GET", f"repos/{repo}/issues/{dashboard_number}/comments?per_page=100")
+    comments = get_paginated(f"repos/{repo}/issues/{dashboard_number}/comments", api_call)
     existing = next(
         (c for c in comments if isinstance(c, dict) and _is_trusted_status_bot_comment(c)),
         None,

@@ -16,8 +16,8 @@ agentic `.md`/`.lock.yml` workflows):
 | **Workbook checks** | `checks.yml` | Deterministic | `push`, `pull_request` | `$0` (Lean build, `starters.py`, `check_labs.py`, `readings.py`, lock + policy + unit tests) | `contents: read` | `checks-<pr\|ref>` (`true`) |
 | **Upstream textbook drift** | `upstream-drift.yml` | Deterministic | `workflow_dispatch` (`dry_run: true`); Phase 3 `schedule` (`23 1 * * 1`) | `$0` (`tools/check_upstream_drift.py`) | `contents: read`, `issues: write` (single idempotent `[upstream drift]` issue) | `upstream-drift` (`false`) |
 | **PR activity** | `pr-activity.yml` | Deterministic | `pull_request` (`main`, 7 lifecycle/sync types) | `$0` (unprivileged wake-up signal only) | `{}` (zero permissions, no secrets, no artifacts) | None (2m no-op) |
-| **Maintenance status** | `maintenance-status.yml` | Deterministic | `workflow_dispatch` (`dry_run: true`, `reconcile_dry_run: true`); Phase 3 `schedule` (`43 * * * *`), `issues`, `issue_comment` | `$0` (`tools/maintenance_status.py` + `tools/automation_reconcile.py`) | `contents: read`, `issues: write`, `actions: write`, `pull-requests: read` | `maintenance-status` (`false`) |
-| **Maintenance dispatch** | `maintenance-dispatch.yml` | Deterministic | `workflow_run` (`PR activity`, `main`), `workflow_dispatch` (`dry_run: true`) | `$0` (`tools/pr_event.py` `v0.4.1` single-owner resolution + App dispatch) | Top-level `{}`; `pr_event` read-only; `dispatch` `actions: write` | `maintenance-dispatch-<head_repo>-<head_branch>` (`false`) |
+| **Maintenance status** | `maintenance-status.yml` | Deterministic | `workflow_dispatch` (`dry_run: true`, `reconcile_dry_run: true`); Phase 3 `schedule` (`43 * * * *`), `issues`, `issue_comment` | `$0` (`tools/maintenance_status.py` + `tools/automation_reconcile.py`) | Top-level `{}`; `refresh`: `issues: write`; `reconcile`: `actions: write` (human/schedule only) | `maintenance-status` (`false`) |
+| **Maintenance dispatch** | `maintenance-dispatch.yml` | Deterministic | `workflow_run` (`PR activity`, `base=main` verified by `pr_event.py`), `workflow_dispatch` (`dry_run: true`) | `$0` (`tools/pr_event.py` `v0.4.1` single-owner resolution + App dispatch) | Top-level `{}`; `pr_event` read-only; `dispatch` `actions: write` | `maintenance-dispatch-<head_repo>-<head_branch>` (`false`) |
 | **Lab reading audit** | `lab-audit.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`session`, `force`); Phase 3 `schedule` (`17 2 1,16 * *`) | `haiku` / `$0.50` / `16` / `25` / `12m` | `agent`: `contents: read`, `issues: read`; `safe-outputs`: **`staged: true`**, `create-issue` (`max: 1`) | `lab-audit` (`false`) |
 | **Maintenance triage** | `maintenance-triage.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`force`, `issue_number`); Phase 3 `schedule` (`17 1 * * *`), `issues`, `issue_comment` | `sonnet` / `$1.00` / `24` / `60` / `12m` | `agent`: read-only (`checkout: false`, `bash: false`, `edit: false`); `safe-outputs`: **`staged: true`**, `update-issue` (`max: 1`, `create-issue: false`) | `maintenance-triage` (`false`) |
 | **Lab upstream sync** | `lab-sync.md` / `.lock.yml` | `gh-aw v1.2.2` | `workflow_dispatch` (`scope`, `force`) **manual only** (no schedule) | `sonnet` / `$2.00` / `30` / `100` / `20m` | `agent`: `contents/issues/pull-requests: read`; `safe-outputs`: **`staged: true`**, `create-pull-request` (`draft: true`, `max: 1`, `allowed-files` excludes `.github/**` & policy scripts) | `lab-sync` (`false`) |
@@ -36,10 +36,12 @@ agentic `.md`/`.lock.yml` workflows):
      preventing concurrency pending-queue cancellations.
    - Per-PR concurrency key format is `pr-<head_repo>:<head_branch>`.
 3. **`v0.4.1` Trusted-Wakeup Reconciliation**:
-   - `tools/automation_reconcile.py` executes rerun planning **only** when
-     `GITHUB_EVENT_NAME in {"schedule", "workflow_dispatch"}`.
-   - At most `MAX_REQUESTS = 3` rerun requests per commit SHA, restricted to automated `main` runs
-     failing in runner/container startup within 6 hours (`run_attempt == 1`).
+   - `tools/automation_reconcile.py` executes rerun planning **only** on `schedule` or a human
+     `workflow_dispatch` (non-`[bot]` `GITHUB_ACTOR`), preventing bot-relayed fork PR events from
+     triggering reruns.
+   - At most `MAX_REQUESTS = 3` rerun requests per commit SHA across all reconcilable workflows,
+     restricted to automated `main` runs failing in runner/container startup within 6 hours
+     (`run_attempt == 1`).
    - `RECONCILE_DRY_RUN` defaults to `true` when unset.
 4. **No `WebFetch` in Agent Containers**:
    - `tools/check_workflow_policy.py` forbids `tools.web-fetch`.
@@ -51,8 +53,11 @@ agentic `.md`/`.lock.yml` workflows):
      files (`README.md`, `UPSTREAM.md`, `tools/readings.py`, `tools/upstream.sha256`, `PLBook/**`,
      `Labs/Evaluation.lean`, `Solutions/**`, `Exercises/**`) with `max-patch-files: 12` and
      `max-patch-size: 128` KB.
-   - `tools/check_workflow_policy.py` rejects any `allowed-files` pattern that matches `.github/**`
-     or policy/check scripts under `tools/`.
+   - `tools/check_workflow_policy.py` rejects any `create-pull-request` or
+     `push-to-pull-request-branch` entry without an explicit `allowed-files` list, as well as any
+     pattern that matches `.github/**`, any `tools/**` path outside the explicit allowlist
+     (`tools/readings.py`, `tools/upstream.sha256`), parent-directory traversal (`..`), or brace
+     expansion (`{...}`).
 6. **Capacity & Cost Controls**:
    - All three agentic workflows share `tools/audit_capacity.py` in `pre_activation`: kill switch
      (`LABS_AI_MODE=manual`), missing `ANTHROPIC_API_KEY` skip, 24-hour same-SHA failure hold
@@ -152,8 +157,11 @@ Only after Phase 2 pilot observations are reviewed and approved:
 
 1. Uncomment the `# Phase 3 activation` triggers in `upstream-drift.yml`, `maintenance-status.yml`,
    `lab-audit.md`, and `maintenance-triage.md` as approved (`lab-sync.md` stays manual-only).
-2. Decide per agentic workflow whether to keep `staged: true` or switch to `staged: false` (for
-   `lab-sync.md`, also uncomment `create-pull-request.github-app` when switching `staged: false`).
+2. Decide per agentic workflow whether to keep `staged: true` or switch to `staged: false`:
+   - For `lab-sync.md`, uncomment `create-pull-request.github-app` when switching `staged: false`.
+   - For `maintenance-triage.md`, verify `safe-outputs.update-issue` keeps
+     `title-prefix: "[maintenance] "` (or pins `target` to the dashboard issue number) and the
+     prompt specifies `operation: "replace"` before switching `staged: false`.
 3. Recompile with `gh aw compile --strict --no-check-update` (`gh-aw v1.2.2`) and run:
    ```sh
    python3 tools/check_workflow_locks.py

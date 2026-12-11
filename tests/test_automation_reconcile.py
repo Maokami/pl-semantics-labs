@@ -32,6 +32,18 @@ def _infra_jobs():
     }
 
 
+def _drift_infra_jobs():
+    return {
+        "jobs": [
+            {
+                "name": "Check upstream textbook drift",
+                "conclusion": "failure",
+                "steps": [{"name": "Set up job", "conclusion": "failure"}],
+            }
+        ]
+    }
+
+
 def _agent_logic_failure_jobs():
     return {
         "jobs": [
@@ -65,13 +77,26 @@ class AutomationReconcileTests(unittest.TestCase):
     def test_v041_trusted_wakeup_only_schedule_and_workflow_dispatch(self):
         import automation_reconcile as ar
 
-        for event in ("schedule", "workflow_dispatch"):
-            with self.subTest(trusted=event):
-                self.assertTrue(ar.trusted_wakeup({"GITHUB_EVENT_NAME": event}))
+        self.assertTrue(ar.trusted_wakeup({"GITHUB_EVENT_NAME": "schedule"}))
+        self.assertTrue(
+            ar.trusted_wakeup({"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": "Maokami"})
+        )
+
+        # Must 3a: bot-dispatched or actor-less workflow_dispatch must NOT be trusted
+        for bot_actor in ("maokami-pl-textbook[bot]", "github-actions[bot]", ""):
+            with self.subTest(bot_actor=bot_actor):
+                self.assertFalse(
+                    ar.trusted_wakeup(
+                        {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": bot_actor}
+                    )
+                )
+        self.assertFalse(ar.trusted_wakeup({"GITHUB_EVENT_NAME": "workflow_dispatch"}))
 
         for event in ("workflow_run", "issues", "issue_comment", "pull_request", "push", ""):
             with self.subTest(untrusted=event):
-                self.assertFalse(ar.trusted_wakeup({"GITHUB_EVENT_NAME": event}))
+                self.assertFalse(
+                    ar.trusted_wakeup({"GITHUB_EVENT_NAME": event, "GITHUB_ACTOR": "Maokami"})
+                )
         self.assertFalse(ar.trusted_wakeup({}))
 
     def test_reconcile_dry_run_defaults_to_true(self):
@@ -129,7 +154,14 @@ class AutomationReconcileTests(unittest.TestCase):
                     return {"workflow_runs": []}
 
                 actions = ar.plan_reruns(
-                    HEAD, NOW, env={"GITHUB_EVENT_NAME": "workflow_dispatch", "LABS_AI_MODE": "auto"}, api_get=fake_get
+                    HEAD,
+                    NOW,
+                    env={
+                        "GITHUB_EVENT_NAME": "workflow_dispatch",
+                        "GITHUB_ACTOR": "Maokami",
+                        "LABS_AI_MODE": "auto",
+                    },
+                    api_get=fake_get,
                 )
                 self.assertEqual(actions, [])
 
@@ -156,6 +188,94 @@ class AutomationReconcileTests(unittest.TestCase):
         )
         self.assertEqual(actions, [])
 
+    def test_enforces_cross_workflow_max_requests_cap_on_same_sha(self):
+        import automation_reconcile as ar
+
+        # Case 1 (Must 5a & Should 9): lab-audit already has 3 prior reruns (latest succeeded),
+        # so maintenance-triage and upstream-drift must plan 0 reruns on the same SHA.
+        prior_3_runs = [
+            _run(604, conclusion="success", run_attempt=2),
+            _run(603, conclusion="success", run_attempt=2),
+            _run(602, conclusion="success", run_attempt=2),
+        ]
+
+        def fake_get_exhausted(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                return {"workflow_runs": prior_3_runs}
+            if "maintenance-triage.lock.yml/runs" in path:
+                return {"workflow_runs": [_run(610)]}
+            if "upstream-drift.yml/runs" in path:
+                return {"workflow_runs": [_run(620)]}
+            if "/runs/610/jobs" in path:
+                return _infra_jobs()
+            if "/runs/620/jobs" in path:
+                return _drift_infra_jobs()
+            raise AssertionError(f"Unexpected path: {path}")
+
+        self.assertEqual(
+            ar.plan_reruns(
+                HEAD,
+                NOW,
+                env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+                api_get=fake_get_exhausted,
+            ),
+            [],
+        )
+
+        # Case 2: 2 prior reruns across workflows -> at most 1 more rerun planned across remaining workflows.
+        def fake_get_two_prior(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                return {
+                    "workflow_runs": [
+                        _run(701, conclusion="success", run_attempt=2),
+                        _run(700, conclusion="success", run_attempt=2),
+                    ]
+                }
+            if "maintenance-triage.lock.yml/runs" in path:
+                return {"workflow_runs": [_run(710)]}
+            if "upstream-drift.yml/runs" in path:
+                return {"workflow_runs": [_run(720)]}
+            if "/runs/710/jobs" in path:
+                return _infra_jobs()
+            if "/runs/720/jobs" in path:
+                return _drift_infra_jobs()
+            raise AssertionError(f"Unexpected path: {path}")
+
+        self.assertEqual(
+            ar.plan_reruns(
+                HEAD,
+                NOW,
+                env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+                api_get=fake_get_two_prior,
+            ),
+            [("rerun", 710, "maintenance-triage.lock.yml")],
+        )
+
+        # Case 3: later workflow (upstream-drift.yml) holds 3 prior reruns -> first pass counts it
+        # before lab-audit can plan a rerun.
+        def fake_get_later_exhausted(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                return {"workflow_runs": [_run(801)]}
+            if "upstream-drift.yml/runs" in path:
+                return {
+                    "workflow_runs": [
+                        _run(820, conclusion="success", run_attempt=4),
+                    ]
+                }
+            if "/runs/801/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        self.assertEqual(
+            ar.plan_reruns(
+                HEAD,
+                NOW,
+                env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"},
+                api_get=fake_get_later_exhausted,
+            ),
+            [],
+        )
+
     def test_manual_ai_mode_skips_ai_workflow_reruns(self):
         import automation_reconcile as ar
 
@@ -164,14 +284,16 @@ class AutomationReconcileTests(unittest.TestCase):
                 return {"workflow_runs": [_run(401)]}
             if "upstream-drift.yml/runs" in path:
                 return {"workflow_runs": [_run(402)]}
-            if "/jobs" in path:
+            if "/runs/401/jobs" in path:
                 return _infra_jobs()
+            if "/runs/402/jobs" in path:
+                return _drift_infra_jobs()
             return {"workflow_runs": []}
 
         actions = ar.plan_reruns(
             HEAD, NOW, env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "manual"}, api_get=fake_get
         )
-        # AI workflow lab-audit.lock.yml skipped; non-AI upstream-drift.yml allowed
+        # AI workflow lab-audit.lock.yml skipped; non-AI upstream-drift.yml with real job name allowed
         self.assertEqual(actions, [("rerun", 402, "upstream-drift.yml")])
 
     def test_main_dry_run_live_rerun_untrusted_skip_and_error_isolation(self):

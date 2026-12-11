@@ -466,6 +466,149 @@ class AuditCapacityTests(unittest.TestCase):
             self.assertIn("ready=false\n", out_path.read_text(encoding="utf-8"))
             self.assertIn("CUSTOM_AI_MODE=manual", sum_path.read_text(encoding="utf-8"))
 
+    def test_upstream_drift_job_infra_startup_failure_detection(self):
+        import audit_capacity as ac
+
+        drift_setup_fail = [
+            {
+                "name": "Check upstream textbook drift",
+                "conclusion": "failure",
+                "steps": [{"name": "Set up job", "conclusion": "failure"}],
+            }
+        ]
+        drift_logic_fail = [
+            {
+                "name": "Check upstream textbook drift",
+                "conclusion": "failure",
+                "steps": [{"name": "Run deterministic upstream drift check", "conclusion": "failure"}],
+            }
+        ]
+        self.assertTrue(
+            ac.infra_start_failure(10, read=lambda p: {"jobs": drift_setup_fail})
+        )
+        self.assertFalse(
+            ac.infra_start_failure(11, read=lambda p: {"jobs": drift_logic_fail})
+        )
+
+    def test_non_blocking_pre_activation_validation_steps_for_sync_and_triage(self):
+        import audit_capacity as ac
+
+        def make_reader(step_name: str):
+            def fake_read(path: str):
+                if "/runs?" in path:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": 777,
+                                "created_at": "2026-12-11T11:30:00Z",
+                                "updated_at": "2026-12-11T11:31:00Z",
+                                "conclusion": "failure",
+                                "status": "completed",
+                                "head_sha": "abc123",
+                                "html_url": "https://github.com/Maokami/pl-semantics-labs/actions/runs/777",
+                                "event": "workflow_dispatch",
+                                "actor": {"login": "Maokami"},
+                                "run_attempt": 1,
+                            }
+                        ]
+                    }
+                if "/runs/777/jobs" in path or "/runs/777/attempts/1/jobs" in path:
+                    return {
+                        "jobs": [
+                            {
+                                "name": "pre_activation",
+                                "conclusion": "failure",
+                                "steps": [{"name": step_name, "conclusion": "failure"}],
+                            },
+                            {"name": "agent", "conclusion": "skipped", "steps": []},
+                        ]
+                    }
+                raise AssertionError(f"Unexpected path: {path}")
+
+            return fake_read
+
+        manual_env = _base_env(
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_ACTOR="Maokami",
+            AUDIT_FORCE="false",
+        )
+        for wf_file, step_name in (
+            ("lab-sync.lock.yml", "Validate sync scope"),
+            ("maintenance-triage.lock.yml", "Collect maintenance queue snapshot"),
+        ):
+            with self.subTest(workflow=wf_file, step=step_name):
+                self.assertIsNone(
+                    ac.hold_reason(
+                        manual_env,
+                        NOW,
+                        read=make_reader(step_name),
+                        workflow_file=wf_file,
+                    )
+                )
+
+    def test_custom_daily_limit_4_allows_third_run_and_blocks_fourth(self):
+        import audit_capacity as ac
+
+        def make_n_runs_reader(count: int):
+            runs = [
+                {
+                    "id": 500 + idx,
+                    "created_at": f"2026-12-11T0{idx + 1}:00:00Z",
+                    "updated_at": f"2026-12-11T0{idx + 1}:05:00Z",
+                    "conclusion": "success",
+                    "status": "completed",
+                    "head_sha": f"sha-{idx}",
+                    "event": "schedule",
+                    "actor": {"login": "github-actions[bot]"},
+                    "run_attempt": 1,
+                }
+                for idx in range(count)
+            ]
+
+            def fake_read(path: str):
+                if "/runs?" in path:
+                    return {"workflow_runs": runs}
+                if "/jobs" in path:
+                    return {
+                        "jobs": [
+                            {
+                                "name": "agent",
+                                "conclusion": "success",
+                                "steps": [
+                                    {
+                                        "name": "Execute Claude Code CLI",
+                                        "conclusion": "success",
+                                        "started_at": "2026-12-11T02:02:00Z",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                raise AssertionError(f"Unexpected path: {path}")
+
+            return fake_read
+
+        # With daily_limit=4, 3 automatic runs today must still be allowed (kills hardcoded limit=2)
+        self.assertIsNone(
+            ac.hold_reason(
+                _base_env(),
+                NOW,
+                read=make_n_runs_reader(3),
+                workflow_file="lab-sync.lock.yml",
+                daily_limit=4,
+            )
+        )
+        # At 4 automatic runs today, the 5th run is blocked
+        reason_4 = ac.hold_reason(
+            _base_env(),
+            NOW,
+            read=make_n_runs_reader(4),
+            workflow_file="lab-sync.lock.yml",
+            daily_limit=4,
+        )
+        self.assertIsNotNone(reason_4)
+        self.assertIn("(4)", reason_4)
+
 
 if __name__ == "__main__":
     unittest.main()

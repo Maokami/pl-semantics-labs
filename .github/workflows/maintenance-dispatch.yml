@@ -3,7 +3,6 @@ on:
   workflow_run:
     workflows: ["PR activity"]
     types: [completed]
-    branches: [main]
   workflow_dispatch:
     inputs:
       dispatch_status:
@@ -151,7 +150,7 @@ jobs:
 
           if [ "$want_status" = "true" ]; then
             if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/maintenance-status.yml/dispatches" \
-              --method POST -f ref=main; then
+              --method POST -f ref=main -f inputs[dry_run]=false; then
               echo "- Dispatched \`maintenance-status.yml\` (PR #${PR_NUMBER:-manual})." >> "$GITHUB_STEP_SUMMARY"
             else
               echo "- Warning: could not dispatch \`maintenance-status.yml\` with current token; scheduled refresh covers it." >> "$GITHUB_STEP_SUMMARY"

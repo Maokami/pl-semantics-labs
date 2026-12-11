@@ -13,9 +13,15 @@ import time
 from typing import Any, Callable, Mapping
 
 from check_upstream_drift import gh_api_call, is_trusted_issue
-from maintenance_status import TRACKED_WORKFLOWS, resolve_dashboard_issue
+from maintenance_status import TRACKED_WORKFLOWS, get_paginated, resolve_dashboard_issue
 
 REPO = "Maokami/pl-semantics-labs"
+SELF_WORKFLOW = "maintenance-triage.lock.yml"
+INTAKE_WORKFLOWS: tuple[tuple[str, str], ...] = tuple(
+    (wf_file, wf_name)
+    for wf_file, wf_name in TRACKED_WORKFLOWS
+    if wf_file != SELF_WORKFLOW
+)
 DEFAULT_DEBOUNCE_SECONDS = 60
 MAX_DEBOUNCE_SECONDS = 120
 SNAPSHOT_MARKER_RE = re.compile(
@@ -57,7 +63,7 @@ def _summarize_labels(item: dict[str, Any]) -> list[str]:
 
 
 def _human_comments(repo: str, number: int, api_call: Callable[..., Any]) -> list[dict[str, Any]]:
-    comments = api_call("GET", f"repos/{repo}/issues/{number}/comments?per_page=100")
+    comments = get_paginated(f"repos/{repo}/issues/{number}/comments", api_call)
     return [
         {"id": int(c["id"]), "body": str(c.get("body") or "")}
         for c in comments
@@ -66,7 +72,7 @@ def _human_comments(repo: str, number: int, api_call: Callable[..., Any]) -> lis
 
 
 def _human_reviews(repo: str, number: int, api_call: Callable[..., Any]) -> list[dict[str, Any]]:
-    reviews = api_call("GET", f"repos/{repo}/pulls/{number}/reviews?per_page=100")
+    reviews = get_paginated(f"repos/{repo}/pulls/{number}/reviews", api_call)
     return [
         {
             "id": int(r["id"]),
@@ -81,7 +87,7 @@ def _human_reviews(repo: str, number: int, api_call: Callable[..., Any]) -> list
 
 def _workflow_states(repo: str, api_call: Callable[..., Any]) -> list[dict[str, Any]]:
     states: list[dict[str, Any]] = []
-    for wf_file, wf_name in TRACKED_WORKFLOWS:
+    for wf_file, wf_name in INTAKE_WORKFLOWS:
         try:
             payload = api_call(
                 "GET",
@@ -123,7 +129,7 @@ def collect_queue_snapshot(
 ) -> tuple[str, list[dict[str, Any]]]:
     """Build a timestamp-free, bot-comment-free SHA-256 queue fingerprint and compact refs."""
     open_prs: list[dict[str, Any]] = []
-    for pr in api_call("GET", f"repos/{repo}/pulls?state=open&per_page=100"):
+    for pr in get_paginated(f"repos/{repo}/pulls?state=open", api_call):
         number = int(pr["number"])
         open_prs.append(
             {
@@ -143,7 +149,7 @@ def collect_queue_snapshot(
         )
 
     open_issues: list[dict[str, Any]] = []
-    for issue in api_call("GET", f"repos/{repo}/issues?state=open&per_page=100"):
+    for issue in get_paginated(f"repos/{repo}/issues?state=open", api_call):
         if not isinstance(issue, dict) or not is_trusted_issue(issue):
             continue
         number = int(issue["number"])

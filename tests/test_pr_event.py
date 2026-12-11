@@ -220,6 +220,26 @@ class PrEventTests(unittest.TestCase):
         self.assertEqual(self._run_outputs(FakeApi(closing, [merged], producer_runs=runs, commit_pulls=[12]))["state_change"], "true")
         self.assertEqual(pr_event.owner(runs, closing, merged)["id"], 6)
 
+    def test_state_change_excludes_events_older_than_3_minute_window(self):
+        # Run starts at 00:10:00Z; WINDOW is 3 minutes -> cutoff is 00:07:00Z.
+        run = make_run(20, created_at="2026-12-11T00:10:00Z")
+        at_boundary_ev = [{"event": "ready_for_review", "created_at": "2026-12-11T00:07:00Z"}]
+        past_boundary_ev = [{"event": "ready_for_review", "created_at": "2026-12-11T00:06:59Z"}]
+        ten_min_old_ev = [{"event": "ready_for_review", "created_at": "2026-12-11T00:00:00Z"}]
+
+        self.assertEqual(
+            self._run_outputs(FakeApi(run, [make_pull()], at_boundary_ev, producer_runs=[run]))["state_change"],
+            "true",
+        )
+        self.assertEqual(
+            self._run_outputs(FakeApi(run, [make_pull()], past_boundary_ev, producer_runs=[run]))["state_change"],
+            "false",
+        )
+        self.assertEqual(
+            self._run_outputs(FakeApi(run, [make_pull()], ten_min_old_ev, producer_runs=[run]))["state_change"],
+            "false",
+        )
+
     def test_run_id_must_be_decimal(self):
         import pr_event
 
