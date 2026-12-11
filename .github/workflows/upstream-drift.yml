@@ -1,0 +1,37 @@
+name: Upstream textbook drift
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report drift in Step Summary only without writing GitHub issues"
+        required: false
+        default: true
+        type: boolean
+  # Phase 3 activation (uncomment after manual pilot sign-off):
+  # schedule:
+  #   - cron: "23 1 * * 1"
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: false
+jobs:
+  drift-check:
+    name: Check upstream textbook drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Run deterministic upstream drift check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "${DRY_RUN:-true}" = "false" ]; then
+            python3 tools/check_upstream_drift.py --apply-issue
+          else
+            python3 tools/check_upstream_drift.py --dry-run
+          fi
