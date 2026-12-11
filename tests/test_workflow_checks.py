@@ -1,0 +1,334 @@
+"""Unit tests for tools/check_workflow_locks.py and tools/check_workflow_policy.py."""
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+try:
+    from hypothesis import given, settings, strategies as st
+
+    HAS_HYPOTHESIS = True
+except ImportError:
+    HAS_HYPOTHESIS = False
+
+
+def _valid_agentic_md(extra_frontmatter: str = "", tools_block: str | None = None,
+                      permissions_block: str | None = None,
+                      on_permissions_block: str | None = None,
+                      concurrency_block: str | None = None,
+                      engine_block: str | None = None,
+                      limits_block: str | None = None) -> str:
+    on_perms = on_permissions_block if on_permissions_block is not None else """  permissions:
+    actions: read
+    contents: read
+    issues: read"""
+    perms = permissions_block if permissions_block is not None else """permissions:
+  contents: read
+  issues: read"""
+    conc = concurrency_block if concurrency_block is not None else """concurrency:
+  group: lab-audit
+  job-discriminator: ${{ github.run_id }}
+  cancel-in-progress: false"""
+    eng = engine_block if engine_block is not None else """engine:
+  id: claude
+  model: haiku
+  args: ["--max-budget-usd", "0.50"]"""
+    limits = limits_block if limits_block is not None else """max-turns: 16
+max-ai-credits: 25
+timeout-minutes: 12"""
+    tools = tools_block if tools_block is not None else """tools:
+  bash: false
+  cli-proxy: false
+  edit: false
+  github:
+    read-only: true
+    toolsets: [repos, issues]"""
+    return f"""---
+name: Lab reading audit
+description: Audit one session.
+on:
+{on_perms}
+  workflow_dispatch:
+{perms}
+{conc}
+{eng}
+{limits}
+{tools}
+{extra_frontmatter}
+safe-outputs:
+  staged: true
+  noop:
+    report-as-issue: false
+---
+
+Prompt body.
+"""
+
+
+class WorkflowLocksTests(unittest.TestCase):
+    def _make_repo(self, root: Path, md_names=("lab-audit.md",),
+                   lock_contents=None, actions_lock=b'{"entries":{}}\n'):
+        wf = root / ".github" / "workflows"
+        aw = root / ".github" / "aw"
+        wf.mkdir(parents=True)
+        aw.mkdir(parents=True)
+        (aw / "actions-lock.json").write_bytes(actions_lock)
+        for name in md_names:
+            (wf / name).write_text("---\nname: Test\n---\nBody\n")
+        for name, data in (lock_contents or {}).items():
+            (wf / name).write_bytes(data)
+
+    def test_rejects_wrong_gh_aw_version(self):
+        import check_workflow_locks as cwl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root, lock_contents={"lab-audit.lock.yml": b"ok\n"})
+            with self.assertRaises(SystemExit) as ctx:
+                cwl.check_locks(
+                    root=root,
+                    check_output=lambda cmd, **kw: "gh aw version v1.2.1\n",
+                )
+            self.assertIn("v1.2.2", str(ctx.exception))
+
+    def test_passes_when_recompiled_bytes_match(self):
+        import check_workflow_locks as cwl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root, lock_contents={"lab-audit.lock.yml": b"compiled-lock\n"})
+
+            def fake_run(cmd, cwd=None, check=False, **kw):
+                return subprocess.CompletedProcess(cmd, 0)
+
+            cwl.check_locks(
+                root=root,
+                check_output=lambda cmd, **kw: "gh aw version v1.2.2\n",
+                runner=fake_run,
+            )
+
+    def test_fails_when_lock_bytes_drift(self):
+        import check_workflow_locks as cwl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root, lock_contents={"lab-audit.lock.yml": b"stale-lock\n"})
+
+            def fake_run(cmd, cwd=None, check=False, **kw):
+                if cmd[:3] == ["gh", "aw", "compile"]:
+                    (Path(cwd) / ".github/workflows/lab-audit.lock.yml").write_bytes(b"fresh-lock\n")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with self.assertRaises(SystemExit) as ctx:
+                cwl.check_locks(
+                    root=root,
+                    check_output=lambda cmd, **kw: "gh aw version v1.2.2\n",
+                    runner=fake_run,
+                )
+            self.assertIn("differ", str(ctx.exception).lower())
+
+    def test_fails_when_lock_missing_for_markdown(self):
+        import check_workflow_locks as cwl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root, md_names=("lab-audit.md", "extra.md"),
+                            lock_contents={"lab-audit.lock.yml": b"ok\n"})
+
+            def fake_run(cmd, cwd=None, check=False, **kw):
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with self.assertRaises(SystemExit) as ctx:
+                cwl.check_locks(
+                    root=root,
+                    check_output=lambda cmd, **kw: "gh aw version v1.2.2\n",
+                    runner=fake_run,
+                )
+            self.assertIn("extra.lock.yml", str(ctx.exception))
+
+    def test_fails_when_orphan_lock_exists(self):
+        import check_workflow_locks as cwl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(
+                root,
+                md_names=("lab-audit.md",),
+                lock_contents={
+                    "lab-audit.lock.yml": b"ok\n",
+                    "orphan.lock.yml": b"stale\n",
+                },
+            )
+
+            def fake_run(cmd, cwd=None, check=False, **kw):
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with self.assertRaises(SystemExit) as ctx:
+                cwl.check_locks(
+                    root=root,
+                    check_output=lambda cmd, **kw: "gh aw version v1.2.2\n",
+                    runner=fake_run,
+                )
+            self.assertIn("orphan.lock.yml", str(ctx.exception))
+
+    def test_fails_when_actions_lock_differs(self):
+        import check_workflow_locks as cwl
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._make_repo(root, lock_contents={"lab-audit.lock.yml": b"ok\n"})
+
+            def fake_run(cmd, cwd=None, check=False, **kw):
+                if cmd[:3] == ["gh", "aw", "compile"]:
+                    (Path(cwd) / ".github/aw/actions-lock.json").write_bytes(b'{"entries":{"x":{}}}\n')
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with self.assertRaises(SystemExit) as ctx:
+                cwl.check_locks(
+                    root=root,
+                    check_output=lambda cmd, **kw: "gh aw version v1.2.2\n",
+                    runner=fake_run,
+                )
+            self.assertIn("actions-lock.json", str(ctx.exception))
+
+
+class WorkflowPolicyTests(unittest.TestCase):
+    def _write_workflows(self, root: Path, files: dict[str, str]):
+        wf = root / ".github" / "workflows"
+        wf.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (wf / name).write_text(content)
+
+    def test_valid_workflows_pass(self):
+        import check_workflow_policy as cwp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_workflows(
+                root,
+                {
+                    "checks.yml": "name: Checks\non: [push, pull_request]\njobs: {}\n",
+                    "lab-audit.md": _valid_agentic_md(),
+                },
+            )
+            self.assertEqual(cwp.check_repository(root), [])
+
+    def test_rejects_pull_request_target_in_mapping_list_and_string(self):
+        import check_workflow_policy as cwp
+
+        samples = [
+            "name: Bad1\non:\n  pull_request_target:\n    types: [opened]\njobs: {}\n",
+            "name: Bad2\non: [push, pull_request_target]\njobs: {}\n",
+            "name: Bad3\non: pull_request_target\njobs: {}\n",
+            "name: Bad4\n'on':\n  pull_request_target: {}\njobs: {}\n",
+        ]
+        for idx, content in enumerate(samples):
+            with self.subTest(sample=idx):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"bad.yml": content})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(any("pull_request_target" in e for e in errors), errors)
+
+    def test_rejects_budget_above_two_dollars_and_invalid_engine(self):
+        import check_workflow_policy as cwp
+
+        cases = [
+            ("wrong engine id", _valid_agentic_md(engine_block="engine:\n  id: codex\n  model: haiku\n  args: ['--max-budget-usd', '0.50']")),
+            ("missing model", _valid_agentic_md(engine_block="engine:\n  id: claude\n  args: ['--max-budget-usd', '0.50']")),
+            ("budget too high", _valid_agentic_md(engine_block="engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', '2.01']")),
+            ("budget equals syntax too high", _valid_agentic_md(engine_block="engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd=2.50']")),
+            ("missing budget", _valid_agentic_md(engine_block="engine:\n  id: claude\n  model: haiku")),
+            ("max-turns too high", _valid_agentic_md(limits_block="max-turns: 51\nmax-ai-credits: 25\ntimeout-minutes: 12")),
+            ("max-ai-credits too high", _valid_agentic_md(limits_block="max-turns: 16\nmax-ai-credits: 101\ntimeout-minutes: 12")),
+            ("missing timeout", _valid_agentic_md(limits_block="max-turns: 16\nmax-ai-credits: 25")),
+            ("cancel-in-progress true", _valid_agentic_md(concurrency_block="concurrency:\n  group: lab-audit\n  cancel-in-progress: true")),
+            ("missing concurrency", _valid_agentic_md(concurrency_block="")),
+            ("web-fetch enabled", _valid_agentic_md(tools_block="tools:\n  bash: false\n  web-fetch:")),
+            ("top-level write permission", _valid_agentic_md(permissions_block="permissions:\n  contents: read\n  issues: write")),
+            ("on.permissions write", _valid_agentic_md(on_permissions_block="  permissions:\n    contents: write")),
+        ]
+        for label, content in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"lab-audit.md": content})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(errors, f"Expected policy failure for {label}")
+
+    def test_allows_budget_at_exact_upper_bound_and_equals_form(self):
+        import check_workflow_policy as cwp
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_workflows(
+                root,
+                {
+                    "lab-audit.md": _valid_agentic_md(
+                        engine_block="engine:\n  id: claude\n  model: sonnet\n  args: ['--max-budget-usd=2.00']",
+                        limits_block="max-turns: 50\nmax-ai-credits: 100\ntimeout-minutes: 30",
+                    )
+                },
+            )
+            self.assertEqual(cwp.check_repository(root), [])
+
+    def test_rejects_malformed_yaml_frontmatter_and_string_write_permissions(self):
+        import check_workflow_policy as cwp
+
+        cases = [
+            ("bad.yml", ":\n  - [\n"),
+            ("bad.md", "no frontmatter here\n"),
+            ("unterminated.md", "---\nname: Oops\n"),
+            (
+                "write_all.md",
+                _valid_agentic_md(permissions_block="permissions: write-all"),
+            ),
+            (
+                "bad_budget.md",
+                _valid_agentic_md(engine_block="engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', 'abc']"),
+            ),
+        ]
+        for filename, content in cases:
+            with self.subTest(file=filename):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {filename: content})
+                    self.assertTrue(cwp.check_repository(root))
+
+    def test_actual_repository_passes_policy(self):
+        import check_workflow_policy as cwp
+
+        self.assertEqual(cwp.check_repository(ROOT), [])
+
+    @unittest.skipUnless(HAS_HYPOTHESIS, "hypothesis not installed in this Python environment")
+    def test_hypothesis_budget_boundary(self):
+        import check_workflow_policy as cwp
+
+        @settings(max_examples=50, derandomize=True)
+        @given(
+            budget=st.decimals(min_value="0.01", max_value="5.00", places=2),
+            turns=st.integers(min_value=1, max_value=80),
+            credits=st.integers(min_value=1, max_value=150),
+        )
+        def prop(budget, turns, credits):
+            content = _valid_agentic_md(
+                engine_block=f"engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', '{budget}']",
+                limits_block=f"max-turns: {turns}\nmax-ai-credits: {credits}\ntimeout-minutes: 12",
+            )
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                self._write_workflows(root, {"lab-audit.md": content})
+                errors = cwp.check_repository(root)
+                expected_ok = (float(budget) <= 2.00) and (turns <= 50) and (credits <= 100)
+                self.assertEqual(len(errors) == 0, expected_ok)
+
+        prop()
+
+
+if __name__ == "__main__":
+    unittest.main()
