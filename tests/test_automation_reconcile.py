@@ -1,0 +1,259 @@
+"""Unit tests for tools/automation_reconcile.py (v0.4.1 wakeup & cap invariants)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import sys
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+REPO = "Maokami/pl-semantics-labs"
+HEAD = "1b9102ca3d798c7e3fece497d34ad74057f1151e"
+NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def _infra_jobs():
+    return {
+        "jobs": [
+            {
+                "name": "agent",
+                "conclusion": "failure",
+                "steps": [{"name": "Download container images", "conclusion": "failure"}],
+            },
+            {
+                "name": "conclusion",
+                "conclusion": "failure",
+                "steps": [{"name": "Handle agent failure", "conclusion": "failure"}],
+            },
+        ]
+    }
+
+
+def _agent_logic_failure_jobs():
+    return {
+        "jobs": [
+            {
+                "name": "agent",
+                "conclusion": "failure",
+                "steps": [{"name": "Execute Claude Code CLI", "conclusion": "failure"}],
+            }
+        ]
+    }
+
+
+def _run(run_id=101, **overrides):
+    data = {
+        "id": run_id,
+        "head_branch": "main",
+        "head_repository": {"full_name": REPO},
+        "head_sha": HEAD,
+        "status": "completed",
+        "conclusion": "failure",
+        "event": "schedule",
+        "actor": {"login": "github-actions[bot]"},
+        "run_attempt": 1,
+        "created_at": "2026-12-11T09:00:00Z",
+    }
+    data.update(overrides)
+    return data
+
+
+class AutomationReconcileTests(unittest.TestCase):
+    def test_v041_trusted_wakeup_only_schedule_and_workflow_dispatch(self):
+        import automation_reconcile as ar
+
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(trusted=event):
+                self.assertTrue(ar.trusted_wakeup({"GITHUB_EVENT_NAME": event}))
+
+        for event in ("workflow_run", "issues", "issue_comment", "pull_request", "push", ""):
+            with self.subTest(untrusted=event):
+                self.assertFalse(ar.trusted_wakeup({"GITHUB_EVENT_NAME": event}))
+        self.assertFalse(ar.trusted_wakeup({}))
+
+    def test_reconcile_dry_run_defaults_to_true(self):
+        import automation_reconcile as ar
+
+        self.assertTrue(ar.is_dry_run({}))
+        self.assertTrue(ar.is_dry_run({"RECONCILE_DRY_RUN": ""}))
+        self.assertTrue(ar.is_dry_run({"RECONCILE_DRY_RUN": "true"}))
+        self.assertTrue(ar.is_dry_run({"RECONCILE_DRY_RUN": "1"}))
+        self.assertFalse(ar.is_dry_run({"RECONCILE_DRY_RUN": "false"}))
+        self.assertFalse(ar.is_dry_run({"RECONCILE_DRY_RUN": "FALSE"}))
+
+    def test_plans_infra_rerun_only_on_trusted_wakeup(self):
+        import automation_reconcile as ar
+
+        def fake_get(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                return {"workflow_runs": [_run(101)]}
+            if "/runs/101/jobs" in path:
+                return _infra_jobs()
+            if "/runs?" in path:
+                return {"workflow_runs": []}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        # Untrusted wakeup plans nothing even if infra failure exists
+        untrusted_actions = ar.plan_reruns(
+            HEAD, NOW, env={"GITHUB_EVENT_NAME": "workflow_run", "LABS_AI_MODE": "auto"}, api_get=fake_get
+        )
+        self.assertEqual(untrusted_actions, [])
+
+        # Trusted schedule plans 1 rerun
+        trusted_actions = ar.plan_reruns(
+            HEAD, NOW, env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"}, api_get=fake_get
+        )
+        self.assertEqual(trusted_actions, [("rerun", 101, "lab-audit.lock.yml")])
+
+    def test_skips_non_infra_old_human_or_already_retried_runs(self):
+        import automation_reconcile as ar
+
+        cases = [
+            ("non-infra failure", [_run(201)], _agent_logic_failure_jobs()),
+            ("older than 6h", [_run(202, created_at="2026-12-11T05:59:59Z")], _infra_jobs()),
+            ("already attempt 2", [_run(203, run_attempt=2)], _infra_jobs()),
+            ("human workflow_dispatch", [_run(204, event="workflow_dispatch", actor={"login": "Maokami"})], _infra_jobs()),
+            ("different head sha", [_run(205, head_sha="0" * 40)], _infra_jobs()),
+            ("in progress", [_run(206, status="in_progress", conclusion=None)], _infra_jobs()),
+        ]
+        for label, runs, jobs in cases:
+            with self.subTest(case=label):
+                def fake_get(path: str, _runs=runs, _jobs=jobs):
+                    if "lab-audit.lock.yml/runs" in path:
+                        return {"workflow_runs": _runs}
+                    if "/jobs" in path:
+                        return _jobs
+                    return {"workflow_runs": []}
+
+                actions = ar.plan_reruns(
+                    HEAD, NOW, env={"GITHUB_EVENT_NAME": "workflow_dispatch", "LABS_AI_MODE": "auto"}, api_get=fake_get
+                )
+                self.assertEqual(actions, [])
+
+    def test_enforces_max_requests_per_sha_cap(self):
+        import automation_reconcile as ar
+
+        # 3 prior rerun attempts on the same SHA -> cap reached (MAX_REQUESTS = 3)
+        runs = [
+            _run(304, run_attempt=1),
+            _run(303, run_attempt=2),
+            _run(302, run_attempt=2),
+            _run(301, run_attempt=2),
+        ]
+
+        def fake_get(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                return {"workflow_runs": runs}
+            if "/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        actions = ar.plan_reruns(
+            HEAD, NOW, env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "auto"}, api_get=fake_get
+        )
+        self.assertEqual(actions, [])
+
+    def test_manual_ai_mode_skips_ai_workflow_reruns(self):
+        import automation_reconcile as ar
+
+        def fake_get(path: str):
+            if "lab-audit.lock.yml/runs" in path:
+                return {"workflow_runs": [_run(401)]}
+            if "upstream-drift.yml/runs" in path:
+                return {"workflow_runs": [_run(402)]}
+            if "/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        actions = ar.plan_reruns(
+            HEAD, NOW, env={"GITHUB_EVENT_NAME": "schedule", "LABS_AI_MODE": "manual"}, api_get=fake_get
+        )
+        # AI workflow lab-audit.lock.yml skipped; non-AI upstream-drift.yml allowed
+        self.assertEqual(actions, [("rerun", 402, "upstream-drift.yml")])
+
+    def test_main_dry_run_live_rerun_untrusted_skip_and_error_isolation(self):
+        import subprocess
+        import tempfile
+        import automation_reconcile as ar
+
+        posted: list[tuple[str, str, object]] = []
+
+        def fake_get(path: str):
+            if path.endswith("/commits/main"):
+                return {"sha": HEAD}
+            if "lab-audit.lock.yml/runs" in path:
+                return {"workflow_runs": [_run(501)]}
+            if "/runs/501/jobs" in path:
+                return _infra_jobs()
+            return {"workflow_runs": []}
+
+        def fake_call(method: str, path: str, payload=None):
+            posted.append((method, path, payload))
+            return {}
+
+        with tempfile.TemporaryDirectory() as td:
+            summary = Path(td) / "summary.md"
+            # Untrusted wakeup skips immediately
+            ar.main(
+                env={"GITHUB_EVENT_NAME": "workflow_run", "GITHUB_STEP_SUMMARY": str(summary)},
+                api_get=fake_get,
+                api_call=fake_call,
+                now=NOW,
+            )
+            self.assertEqual(posted, [])
+            self.assertIn("untrusted wakeup", summary.read_text(encoding="utf-8"))
+
+            # Trusted schedule with default dry-run previews without POST
+            ar.main(
+                env={"GITHUB_EVENT_NAME": "schedule", "GITHUB_STEP_SUMMARY": str(summary)},
+                api_get=fake_get,
+                api_call=fake_call,
+                now=NOW,
+            )
+            self.assertEqual(posted, [])
+            self.assertIn("Dry run · rerun run 501", summary.read_text(encoding="utf-8"))
+
+            # Trusted schedule with RECONCILE_DRY_RUN=false posts rerun
+            ar.main(
+                env={
+                    "GITHUB_EVENT_NAME": "schedule",
+                    "RECONCILE_DRY_RUN": "false",
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                },
+                api_get=fake_get,
+                api_call=fake_call,
+                now=NOW,
+            )
+            self.assertEqual(posted, [("POST", f"repos/{REPO}/actions/runs/501/rerun", {})])
+
+            # No-action path
+            ar.main(
+                env={"GITHUB_EVENT_NAME": "schedule", "GITHUB_STEP_SUMMARY": str(summary)},
+                api_get=lambda p: {"sha": HEAD} if p.endswith("/commits/main") else {"workflow_runs": []},
+                api_call=fake_call,
+                now=NOW,
+            )
+            self.assertIn("No reconciliation action", summary.read_text(encoding="utf-8"))
+
+            # Isolated API error raises RuntimeError after processing remaining workflows
+            def broken_get(path: str):
+                if path.endswith("/commits/main"):
+                    return {"sha": HEAD}
+                if "lab-audit.lock.yml/runs" in path:
+                    raise subprocess.CalledProcessError(1, "gh")
+                return {"workflow_runs": []}
+
+            with self.assertRaises(RuntimeError):
+                ar.main(
+                    env={"GITHUB_EVENT_NAME": "schedule", "GITHUB_STEP_SUMMARY": str(summary)},
+                    api_get=broken_get,
+                    api_call=fake_call,
+                    now=NOW,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

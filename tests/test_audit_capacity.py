@@ -382,6 +382,90 @@ class AuditCapacityTests(unittest.TestCase):
         self.assertIsNotNone(reason_other)
         self.assertIn("24 hours", reason_other)
 
+    def test_generalized_workflow_file_daily_limit_and_mode_var(self):
+        import audit_capacity as ac
+
+        requested_paths: list[str] = []
+
+        def fake_read(path):
+            requested_paths.append(path)
+            if "/runs?" in path:
+                return {"workflow_runs": []}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        # Custom mode-var killswitch
+        reason_mode = ac.hold_reason(
+            _base_env(CUSTOM_AI_MODE="manual"),
+            NOW,
+            read=fake_read,
+            workflow_file="maintenance-triage.lock.yml",
+            daily_limit=12,
+            mode_var="CUSTOM_AI_MODE",
+        )
+        self.assertIsNotNone(reason_mode)
+        self.assertIn("CUSTOM_AI_MODE=manual", reason_mode)
+
+        # Custom workflow-file queries the specified lock workflow
+        reason_ok = ac.hold_reason(
+            _base_env(CUSTOM_AI_MODE="auto"),
+            NOW,
+            read=fake_read,
+            workflow_file="maintenance-triage.lock.yml",
+            daily_limit=12,
+            mode_var="CUSTOM_AI_MODE",
+        )
+        self.assertIsNone(reason_ok)
+        self.assertTrue(
+            any("maintenance-triage.lock.yml/runs" in p for p in requested_paths),
+            requested_paths,
+        )
+
+        # CLI parser accepts --workflow-file, --daily-limit, --mode-var
+        args = ac.parse_args(
+            [
+                "--workflow-file",
+                "lab-sync.lock.yml",
+                "--daily-limit",
+                "4",
+                "--mode-var",
+                "LABS_AI_MODE",
+            ]
+        )
+        self.assertEqual(args.workflow_file, "lab-sync.lock.yml")
+        self.assertEqual(args.daily_limit, 4)
+        self.assertEqual(args.mode_var, "LABS_AI_MODE")
+
+        # main() forwards CLI flags and writes GITHUB_OUTPUT + GITHUB_STEP_SUMMARY on hold
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "out"
+            sum_path = Path(td) / "sum"
+            with patch.dict(
+                os.environ,
+                {
+                    "CUSTOM_AI_MODE": "manual",
+                    "HAS_KEY": "true",
+                    "GITHUB_OUTPUT": str(out_path),
+                    "GITHUB_STEP_SUMMARY": str(sum_path),
+                },
+                clear=False,
+            ):
+                ac.main(
+                    [
+                        "--workflow-file",
+                        "maintenance-triage.lock.yml",
+                        "--daily-limit",
+                        "12",
+                        "--mode-var",
+                        "CUSTOM_AI_MODE",
+                    ]
+                )
+            self.assertIn("ready=false\n", out_path.read_text(encoding="utf-8"))
+            self.assertIn("CUSTOM_AI_MODE=manual", sum_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
