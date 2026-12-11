@@ -18,7 +18,16 @@ FAILURE_HOLD_WINDOW = timedelta(hours=24)
 DAILY_HISTORY_LOOKBACK = timedelta(days=1)
 DEFAULT_DAILY_AUTOMATIC_LIMIT = 2
 CLAUDE_EXECUTION_STEP = "Execute Claude Code CLI"
+INFRA_STARTUP_JOBS = frozenset({"agent", "Check upstream textbook drift"})
+INFRA_STARTUP_STEPS = frozenset({"Download container images", "Set up job"})
 INTAKE_VALIDATION_STEP = ("pre_activation", "Select audit session")
+INTAKE_VALIDATION_STEPS = frozenset(
+    {
+        ("pre_activation", "Select audit session"),
+        ("pre_activation", "Validate sync scope"),
+        ("pre_activation", "Collect maintenance queue snapshot"),
+    }
+)
 HISTORY_UNAVAILABLE = (
     "Actions run history is unavailable. "
     "Check GitHub status, API rate limits, and actions:read access."
@@ -59,19 +68,25 @@ def _failed_jobs_and_steps(
     return failed_jobs, failures
 
 
-def _is_infra_start_failure(jobs: list[dict[str, Any]]) -> bool:
+def _is_infra_start_failure(
+    jobs: list[dict[str, Any]],
+    *,
+    startup_jobs: frozenset[str] = INFRA_STARTUP_JOBS,
+) -> bool:
     failed_jobs, failures = _failed_jobs_and_steps(jobs)
     startup_steps = {
-        ("agent", "Download container images"),
-        ("agent", "Set up job"),
+        (job_name, step_name)
+        for job_name in startup_jobs
+        for step_name in INFRA_STARTUP_STEPS
     }
+    allowed_failed_jobs = startup_jobs | {"conclusion"}
     return (
         any(failure in startup_steps for failure in failures)
         and all(
             failure in startup_steps or failure == ("conclusion", "Handle agent failure")
             for failure in failures
         )
-        and all(job["name"] in {"agent", "conclusion"} for job in failed_jobs)
+        and all(job["name"] in allowed_failed_jobs for job in failed_jobs)
     )
 
 
@@ -87,7 +102,7 @@ def _is_pre_activation_input_failure(jobs: list[dict[str, Any]]) -> bool:
         and bool(failed_jobs)
         and all(job["name"] == "pre_activation" for job in failed_jobs)
         and bool(failures)
-        and all(failure == INTAKE_VALIDATION_STEP for failure in failures)
+        and all(failure in INTAKE_VALIDATION_STEPS for failure in failures)
     )
 
 
@@ -96,10 +111,11 @@ def infra_start_failure(
     *,
     read: Callable[[str], Any] = gh_api_get,
     repo: str = REPO,
+    startup_jobs: frozenset[str] = INFRA_STARTUP_JOBS,
 ) -> bool:
     """Return True if a failed run failed only in container/runner startup steps."""
     jobs = read(f"repos/{repo}/actions/runs/{int(run_id)}/jobs?per_page=100")["jobs"]
-    return _is_infra_start_failure(jobs)
+    return _is_infra_start_failure(jobs, startup_jobs=startup_jobs)
 
 
 def non_blocking_failure(

@@ -285,6 +285,99 @@ class MaintenanceIntakeTests(unittest.TestCase):
                 mi.main()
             self.assertIn("run=true\n", out_file.read_text(encoding="utf-8"))
 
+    def test_fingerprint_ignores_self_maintenance_triage_workflow_status(self):
+        import maintenance_intake as mi
+
+        board = {
+            "number": 20,
+            "title": "[maintenance] Repository status",
+            "state": "open",
+            "body": "Initial dashboard",
+            "user": {"login": "Maokami"},
+            "author_association": "OWNER",
+        }
+        queried_paths: list[str] = []
+
+        def make_api(triage_status: str):
+            base_api = _make_fake_api(
+                board=board,
+                runs_by_wf={
+                    "checks.yml": [
+                        {"id": 1, "head_sha": "1b9102c", "status": "completed", "conclusion": "success"}
+                    ],
+                    "maintenance-triage.lock.yml": [
+                        {"id": 99, "head_sha": "1b9102c", "status": triage_status, "conclusion": None}
+                    ],
+                },
+            )
+
+            def wrapped(method: str, path: str, payload=None):
+                queried_paths.append(path)
+                return base_api(method, path, payload)
+
+            return wrapped
+
+        k_queued, _ = mi.collect_queue_snapshot(REPO, 20, api_call=make_api("queued"))
+        k_inprog, _ = mi.collect_queue_snapshot(REPO, 20, api_call=make_api("in_progress"))
+        self.assertEqual(k_queued, k_inprog)
+        self.assertFalse(
+            any("maintenance-triage.lock.yml" in p for p in queried_paths),
+            queried_paths,
+        )
+
+    def test_collect_queue_snapshot_paginates_comments_and_issues(self):
+        import maintenance_intake as mi
+
+        board = {
+            "number": 20,
+            "title": "[maintenance] Repository status",
+            "state": "open",
+            "body": "Dashboard",
+            "user": {"login": "Maokami"},
+            "author_association": "OWNER",
+        }
+        pr = {
+            "number": 9,
+            "title": "PR 9",
+            "body": "",
+            "state": "open",
+            "draft": False,
+            "base": {"ref": "main"},
+            "head": {"sha": "abc1234"},
+            "labels": [],
+            "html_url": f"https://github.com/{REPO}/pull/9",
+        }
+        page1_bot_comments = [
+            {"id": i, "body": f"bot {i}", "user": {"login": "github-actions[bot]", "type": "Bot"}}
+            for i in range(1, 101)
+        ]
+        page2_human_comment = [
+            {"id": 101, "body": "Human on page 2", "user": {"login": "Maokami", "type": "User"}}
+        ]
+
+        def make_paginated_api(include_page2_human: bool):
+            def api_call(method: str, path: str, payload=None):
+                assert method == "GET"
+                if path.startswith(f"repos/{REPO}/pulls?state=open"):
+                    return [pr] if "page=2" not in path else []
+                if path.startswith(f"repos/{REPO}/issues?state=open"):
+                    return [board] if "page=2" not in path else []
+                if path.startswith(f"repos/{REPO}/issues/9/comments"):
+                    if "page=2" in path:
+                        return page2_human_comment if include_page2_human else []
+                    return page1_bot_comments
+                if path.startswith(f"repos/{REPO}/pulls/9/reviews"):
+                    return []
+                if "/actions/workflows/" in path:
+                    return {"workflow_runs": []}
+                raise AssertionError(f"Unexpected path: {path}")
+
+            return api_call
+
+        key_without, _ = mi.collect_queue_snapshot(REPO, 20, api_call=make_paginated_api(False))
+        key_with, _ = mi.collect_queue_snapshot(REPO, 20, api_call=make_paginated_api(True))
+        self.assertNotEqual(key_without, key_with)
+
 
 if __name__ == "__main__":
     unittest.main()

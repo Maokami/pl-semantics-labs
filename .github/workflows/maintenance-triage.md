@@ -2,6 +2,7 @@
 name: Maintenance triage
 description: Advisory repository triage for open pull requests, trusted issues, and recent workflow status.
 on:
+  roles: all
   permissions:
     actions: read
     contents: read
@@ -98,6 +99,7 @@ safe-outputs:
       model: haiku
   update-issue:
     target: '*'
+    title-prefix: "[maintenance] "
     body: true
     max: 1
   create-issue: false
@@ -126,8 +128,8 @@ Inspect the dashboard issue (`#${{ needs.pre_activation.outputs.dashboard_number
 comments first, then read the listed open PRs, trusted issues, and recent workflow runs using the
 read-only GitHub tools. Do not check out PR branches or run code.
 
-Produce one concise English body replacement (`update-issue` targeting issue
-`#${{ needs.pre_activation.outputs.dashboard_number }}`) containing:
+Produce one concise English body replacement (`update-issue` with `operation: "replace"` targeting
+issue `#${{ needs.pre_activation.outputs.dashboard_number }}`) containing:
 1. Snapshot timestamp (`${{ needs.pre_activation.outputs.observed_at }}`), link to this Actions run,
    and a link to the bot's live `$0` status comment if present.
 2. Up to three highest-priority open items requiring a maintainer decision or resolving a real

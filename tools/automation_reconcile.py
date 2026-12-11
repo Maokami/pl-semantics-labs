@@ -17,7 +17,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Callable, Iterator, Mapping
 
-from audit_capacity import actions_timestamp, gh_api_get, infra_start_failure
+from audit_capacity import actions_timestamp, gh_api_get, human_actor, infra_start_failure
 from check_upstream_drift import TRUSTED_ISSUE_BOTS, gh_api_call
 
 REPO = "Maokami/pl-semantics-labs"
@@ -34,8 +34,13 @@ RECONCILABLE_WORKFLOWS: tuple[str, ...] = (
 
 
 def trusted_wakeup(env: Mapping[str, str] = os.environ) -> bool:
-    """Return True iff the trigger event is schedule or manual workflow_dispatch (v0.4.1)."""
-    return env.get("GITHUB_EVENT_NAME") in TRUSTED_WAKEUP_EVENTS
+    """Return True iff the trigger event is schedule or human workflow_dispatch (v0.4.1)."""
+    event = env.get("GITHUB_EVENT_NAME")
+    if event == "schedule":
+        return True
+    if event == "workflow_dispatch":
+        return human_actor(env.get("GITHUB_ACTOR", ""))
+    return False
 
 
 def is_dry_run(env: Mapping[str, str] = os.environ) -> bool:
@@ -110,25 +115,32 @@ def plan_reruns(
 
     error_list = [] if errors is None else errors
     ai_mode = (env.get("LABS_AI_MODE") or "auto").strip()
-    planned: list[tuple[str, int, str]] = []
-    total_reruns_on_sha = 0
-
     summary_path = env.get("GITHUB_STEP_SUMMARY")
+
+    # Pass 1: collect same-repo main runs and sum prior reruns on head_sha across all workflows.
+    runs_by_workflow: dict[str, list[dict[str, Any]]] = {}
+    total_prior = 0
     for workflow in workflows:
-        if workflow.endswith(".lock.yml") and ai_mode != "auto":
-            continue
         with isolate(workflow, error_list, summary_path=summary_path):
             payload = api_get(
                 f"repos/{repo}/actions/workflows/{workflow}/runs?branch={BASE}&per_page=30"
             )
             runs = _same_repo_main_runs(payload.get("workflow_runs") or [], repo)
-            if not runs:
-                continue
+            runs_by_workflow[workflow] = runs
+            total_prior += _prior_reruns_for_sha(runs, head_sha)
 
-            prior_for_wf = _prior_reruns_for_sha(runs, head_sha)
-            if prior_for_wf >= MAX_REQUESTS or total_reruns_on_sha + prior_for_wf >= MAX_REQUESTS:
-                continue
+    # Pass 2: plan eligible reruns without exceeding cross-workflow MAX_REQUESTS per SHA.
+    planned: list[tuple[str, int, str]] = []
+    for workflow in workflows:
+        if total_prior + len(planned) >= MAX_REQUESTS:
+            break
+        if workflow.endswith(".lock.yml") and ai_mode != "auto":
+            continue
+        runs = runs_by_workflow.get(workflow)
+        if not runs:
+            continue
 
+        with isolate(workflow, error_list, summary_path=summary_path):
             latest = runs[0]
             created = actions_timestamp(latest["created_at"])
             age = now - created
@@ -142,7 +154,6 @@ def plan_reruns(
                 and infra_start_failure(int(latest["id"]), read=api_get, repo=repo)
             ):
                 planned.append(("rerun", int(latest["id"]), workflow))
-                total_reruns_on_sha += prior_for_wf + 1
 
     return planned
 

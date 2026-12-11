@@ -19,11 +19,7 @@ on:
   #   types: [opened, edited, reopened, closed, labeled, unlabeled]
   # issue_comment:
   #   types: [created, edited, deleted]
-permissions:
-  contents: read
-  issues: write
-  actions: write
-  pull-requests: read
+permissions: {}
 concurrency:
   group: maintenance-status
   cancel-in-progress: false
@@ -58,6 +54,9 @@ jobs:
 
   reconcile:
     name: Reconcile infra startup failures
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && !endsWith(github.actor, '[bot]'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

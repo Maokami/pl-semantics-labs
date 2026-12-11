@@ -1,8 +1,9 @@
 """Validate deterministic security and budget policies across GitHub workflows."""
 
 from decimal import Decimal, InvalidOperation
-import fnmatch
 from pathlib import Path
+import posixpath
+import re
 import sys
 from typing import Any
 
@@ -14,18 +15,31 @@ MAX_BUDGET_USD = Decimal("2.00")
 MAX_TURNS_LIMIT = 50
 MAX_AI_CREDITS_LIMIT = 100
 ALLOWED_READ_ONLY_PERMISSIONS = frozenset({"read", "none"})
+ALLOWED_TOOLS_PR_PATHS = frozenset(
+    {
+        "tools/readings.py",
+        "tools/upstream.sha256",
+    }
+)
 PROTECTED_PR_PROBE_PATHS = (
     ".github/workflows/checks.yml",
     ".github/workflows/lab-sync.md",
     ".github/aw/actions-lock.json",
+    ".github/CODEOWNERS",
     "tools/check_workflow_policy.py",
     "tools/check_workflow_locks.py",
     "tools/check_labs.py",
+    "tools/check_upstream_drift.py",
     "tools/audit_capacity.py",
+    "tools/audit_intake.py",
+    "tools/prepare_audit_context.py",
+    "tools/starters.py",
     "tools/pr_event.py",
     "tools/maintenance_status.py",
     "tools/maintenance_intake.py",
     "tools/automation_reconcile.py",
+    "tools/__protected_probe__.py",
+    "tools/sub/__protected_probe__.py",
 )
 
 
@@ -117,38 +131,106 @@ def _check_positive_int_limit(
         errors.append(f"{prefix}: {field}={value} exceeds policy maximum {maximum}")
 
 
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate a POSIX glob pattern into a regex matching gh-aw glob semantics (** vs *)."""
+    parts: list[str] = ["^"]
+    idx = 0
+    length = len(pattern)
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "*":
+            if idx + 1 < length and pattern[idx + 1] == "*":
+                if idx + 2 < length and pattern[idx + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    idx += 3
+                else:
+                    parts.append(".*")
+                    idx += 2
+            else:
+                parts.append("[^/]*")
+                idx += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            idx += 1
+        elif ch == "[":
+            end = idx + 1
+            if end < length and pattern[end] in {"!", "^"}:
+                end += 1
+            if end < length and pattern[end] == "]":
+                end += 1
+            while end < length and pattern[end] != "]":
+                end += 1
+            if end >= length:
+                parts.append(r"\[")
+                idx += 1
+            else:
+                body = pattern[idx + 1 : end]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                parts.append(f"[{body}]")
+                idx = end + 1
+        else:
+            parts.append(re.escape(ch))
+            idx += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _normalize_allowed_pattern(pattern: str) -> str | None:
+    """Normalize an allowed-files pattern or return None if syntactically unsafe."""
+    raw = pattern.strip().replace("\\", "/")
+    if not raw or "{" in raw or "}" in raw:
+        return None
+    if any(seg == ".." for seg in raw.split("/")):
+        return None
+    norm = posixpath.normpath(raw).lstrip("/")
+    if not norm or norm == ".":
+        return None
+    return norm
+
+
 def _pattern_matches_protected_path(pattern: str, probe: str) -> bool:
-    """Return True if a glob/path pattern could match a protected workflow or policy file."""
-    norm = pattern.strip()
-    while norm.startswith("./"):
-        norm = norm[2:]
-    norm = norm.lstrip("/")
-    if not norm:
+    """Return True if a glob/path pattern is unsafe or could match a protected file."""
+    norm = _normalize_allowed_pattern(pattern)
+    if norm is None:
         return True
-    if norm in {"*", "**", "**/*", ".*", ".**"}:
+    if norm in ALLOWED_TOOLS_PR_PATHS:
+        return False
+
+    stripped = norm
+    while stripped.startswith("**/"):
+        stripped = stripped[3:]
+    if stripped in {"", "*", "**", ".*", ".**"}:
         return True
-    if norm == ".github" or norm.startswith(".github/"):
+    if stripped == ".github" or stripped.startswith(".github/"):
         return True
-    if norm.startswith("tools/check_") or norm in {"tools/*", "tools/**", "tools"}:
+    if stripped == "tools" or stripped.startswith("tools/"):
         return True
-    if fnmatch.fnmatch(probe, norm):
+
+    regex = _glob_to_regex(norm)
+    if regex.match(probe):
         return True
-    # Also check prefix globbing like '.git*' or '**/check_*.py'
-    if "/" not in norm and fnmatch.fnmatch(probe.split("/", 1)[0], norm):
-        return True
-    if norm.startswith("**/") and fnmatch.fnmatch(probe.rsplit("/", 1)[-1], norm[3:]):
+    if "/" not in norm and (regex.match(".github") or regex.match("tools")):
         return True
     return False
 
 
 def _check_safe_outputs_pr_files(fm: dict[Any, Any], prefix: str, errors: list[str]) -> None:
-    """Ensure PR-creating safe-outputs restrict allowed-files away from .github/ and policy tools."""
+    """Ensure PR-creating safe-outputs restrict allowed-files away from .github/ and tools/."""
     safe_outputs = fm.get("safe-outputs")
     if not isinstance(safe_outputs, dict):
         return
     for key in ("create-pull-request", "push-to-pull-request-branch"):
-        cfg = safe_outputs.get(key)
+        if key not in safe_outputs:
+            continue
+        cfg = safe_outputs[key]
+        if cfg is False:
+            continue
         if not isinstance(cfg, dict):
+            errors.append(
+                f"{prefix}: safe-outputs.{key} must be a mapping with non-empty allowed-files "
+                f"(found {cfg!r})"
+            )
             continue
         allowed = cfg.get("allowed-files")
         if not isinstance(allowed, list) or not allowed:

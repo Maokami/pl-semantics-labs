@@ -515,11 +515,123 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertIn("maokami-pl-textbook", dispatch_text)
         self.assertIn('"$ai_mode" = "manual"', dispatch_text)
         self.assertIn("needs.pr_event.outputs.state_change == 'true'", dispatch_text)
+        self.assertIn("-f inputs[dry_run]=false", dispatch_text)
 
-        # Verify maintenance-status defaults reconcile_dry_run and dry_run to true
+        # Must 1: maintenance-dispatch workflow_run must not filter on branches (head_branch != base)
+        import yaml
+
+        dispatch_doc = yaml.safe_load(dispatch_text)
+        dispatch_on = dispatch_doc["on"] if "on" in dispatch_doc else dispatch_doc[True]
+        self.assertNotIn("branches", dispatch_on["workflow_run"])
+
+        # Must 2 & Should 8: maintenance-triage declares on.roles: all, no GH_AW_REQUIRED_ROLES gate,
+        # title-prefix "[maintenance] ", and operation: "replace"
+        import json
+
+        triage_md_text = (wf_dir / "maintenance-triage.md").read_text(encoding="utf-8")
+        triage_lock_text = (wf_dir / "maintenance-triage.lock.yml").read_text(encoding="utf-8")
+        self.assertNotIn("GH_AW_REQUIRED_ROLES", triage_lock_text)
+        self.assertIn('title-prefix: "[maintenance] "', triage_md_text)
+        self.assertIn('operation: "replace"', triage_md_text)
+        triage_lock_doc = yaml.safe_load(triage_lock_text)
+        safe_steps = triage_lock_doc["jobs"]["safe_outputs"]["steps"]
+        process_step = next(s for s in safe_steps if s.get("id") == "process_safe_outputs")
+        handler_cfg = json.loads(process_step["env"]["GH_AW_SAFE_OUTPUTS_HANDLER_CONFIG"])
+        self.assertEqual(handler_cfg["update_issue"]["title_prefix"], "[maintenance] ")
+
+        # Must 3a & Should 10: maintenance-status top-level permissions: {} and reconcile blocks [bot]
         status_text = (wf_dir / "maintenance-status.yml").read_text(encoding="utf-8")
+        status_doc = yaml.safe_load(status_text)
+        self.assertEqual(status_doc.get("permissions"), {})
+        reconcile_if = str(status_doc["jobs"]["reconcile"].get("if") or "")
+        self.assertIn("!endsWith(github.actor, '[bot]')", reconcile_if)
         self.assertIn("reconcile_dry_run:", status_text)
         self.assertIn("cancel-in-progress: false", status_text)
+
+    def test_rejects_null_bool_pr_safe_outputs_and_glob_bypass_probes(self):
+        import check_workflow_policy as cwp
+
+        # Must 4 (a): null, true, or non-dict create-pull-request / push-to-pull-request-branch
+        non_dict_cases = [
+            ("create-pull-request null", "safe-outputs:\n  staged: true\n  create-pull-request:\n"),
+            ("create-pull-request true", "safe-outputs:\n  staged: true\n  create-pull-request: true\n"),
+            ("push-to-pull-request-branch null", "safe-outputs:\n  staged: true\n  push-to-pull-request-branch:\n"),
+            ("push-to-pull-request-branch true", "safe-outputs:\n  staged: true\n  push-to-pull-request-branch: true\n"),
+        ]
+        for label, safe_out in non_dict_cases:
+            with self.subTest(case=label):
+                content = _valid_agentic_md().replace(
+                    "safe-outputs:\n  staged: true\n  noop:\n    report-as-issue: false\n",
+                    safe_out,
+                )
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"lab-sync.md": content})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(errors, f"Expected policy error for {label}")
+
+        # Explicitly false create-pull-request / push-to-pull-request-branch remains allowed
+        disabled_out = (
+            "safe-outputs:\n"
+            "  staged: true\n"
+            "  create-pull-request: false\n"
+            "  push-to-pull-request-branch: false\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_workflows(
+                root,
+                {
+                    "disabled.md": _valid_agentic_md().replace(
+                        "safe-outputs:\n  staged: true\n  noop:\n    report-as-issue: false\n",
+                        disabled_out,
+                    )
+                },
+            )
+            self.assertEqual(cwp.check_repository(root), [])
+
+        # Must 4 (b): glob, traversal, brace, backslash, and arbitrary tools/** bypass probes
+        bypass_probes = [
+            ("double-star dot-github dir", "**/.github/**"),
+            ("double-star dot-github workflows star", "**/.github/workflows/*"),
+            ("double-star tools policy", "**/tools/check_workflow_policy.py"),
+            ("double-star tools dir", "**/tools/**"),
+            ("parent traversal to github", "a/../.github/workflows/checks.yml"),
+            ("parent traversal to tools", "Solutions/../tools/starters.py"),
+            ("parent traversal to readme", "Solutions/../README.md"),
+            ("leading parent traversal", "../README.md"),
+            ("tools starters", "tools/starters.py"),
+            ("tools prepare_audit_context", "tools/prepare_audit_context.py"),
+            ("tools audit_intake", "tools/audit_intake.py"),
+            ("tools arbitrary new script", "tools/unlisted_helper.py"),
+            ("brace expansion", "{README.md,.github/workflows/checks.yml}"),
+            ("backslash separator", r".github\workflows\checks.yml"),
+            ("backslash tools", r"tools\starters.py"),
+            ("question-mark glob on github", ".git?ub/workflows/checks.yml"),
+            ("bracket char-class on tools", "[t]ools/starters.py"),
+            ("negated bracket char-class on tools", "[!x]ools/starters.py"),
+            ("dot directory", "."),
+            ("unclosed bracket on dot-github", ".github/workflows/[checks.yml"),
+        ]
+        for label, entry in bypass_probes:
+            with self.subTest(probe=label, entry=entry):
+                safe_out = (
+                    "safe-outputs:\n"
+                    "  staged: true\n"
+                    "  create-pull-request:\n"
+                    "    draft: true\n"
+                    "    max: 1\n"
+                    f"    allowed-files:\n      - '{entry}'\n"
+                )
+                content = _valid_agentic_md().replace(
+                    "safe-outputs:\n  staged: true\n  noop:\n    report-as-issue: false\n",
+                    safe_out,
+                )
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"lab-sync.md": content})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(errors, f"Expected policy error for probe {label}: {entry!r}")
 
 
 if __name__ == "__main__":
