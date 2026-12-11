@@ -51,7 +51,7 @@ network:
   allowed:
     - defaults
     - github
-    - pl-semantics-textbook.moonlitwhale2.chatgpt.site
+    - maokami.github.io
 tools:
   bash: false
   cli-proxy: false
