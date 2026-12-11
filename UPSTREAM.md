@@ -8,8 +8,14 @@ Its header credits Wojciech Różowski’s Lean port of Leroy’s IMP. Its accom
 [LGPL 2.1 text](PLBook/IMP/LICENSE.md) is included verbatim.
 `Labs/Evaluation.lean` takes the import, namespace and inductive declaration
 `Evaluates` from `verso/PLBook/IMP/Arithmetic.lean`, ending before `occurs`.
-All four pinned files remain byte-for-byte identical (matching `tools/upstream.sha256`)
-on upstream `main` as of `f00578c1a23cbbdb5cf917c20bcc89fdb0daa2ba`.
+`Labs/Paths.lean` takes the definitions `PathOfLength`, `withSuffix`, `ectx`, and
+`ectx.plug` verbatim from `verso/PLBook/IMP/Paths.lean` at textbook commit
+`b860625a00d92348ce5afe126a8d6ff446d67c8c`, omitting all theorems so no exercise
+answers are imported. `Labs/Equivalence.lean` likewise takes `Equivalent`,
+`ccontext`, and `ccontext.plug` verbatim from `verso/PLBook/IMP/Equivalence.lean`
+at the same commit. The original four pinned files remain byte-for-byte identical
+on upstream `main` as of `b860625a00d92348ce5afe126a8d6ff446d67c8c`, and all six
+files are verified by `tools/upstream.sha256`.
 [Textbook repository](https://github.com/Maokami/programming-languages) ·
 [Textbook Lean sources](https://maokami.github.io/programming-languages/lean/) ·
 [Leroy port](https://github.com/leanprover/LeroyCompilerVerificationCourse/tree/a2730e7f9228b9d7ecf4510f1f8652f2cae7ba01)
@@ -25,4 +31,4 @@ to Logical Verification* (2026). Its numbered tasks and local hints in
 provide additional practice reading inductive evidence. For a language where
 the branches of a choice can give different results, see
 [Exercise 9](https://github.com/lean-forward/logical_verification_2026/blob/460f6be0846eefc3d9441e4e48d75753fcfe1709/lean/LoVe/LoVe09_OperationalSemantics_ExerciseSheet.lean).
-The three IMP exercises use this textbook’s rules and examples.
+The six IMP exercises use this textbook’s rules and examples.
