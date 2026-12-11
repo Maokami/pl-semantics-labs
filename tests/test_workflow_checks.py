@@ -406,6 +406,121 @@ class WorkflowPolicyTests(unittest.TestCase):
         wf_text = (ROOT / ".github" / "workflows" / "upstream-drift.yml").read_text(encoding="utf-8")
         self.assertIn('"$GITHUB_EVENT_NAME" = "schedule"', wf_text)
 
+    def test_rejects_unsafe_create_pull_request_allowed_files(self):
+        import check_workflow_policy as cwp
+
+        unsafe_cases = [
+            ("dot-github prefix", [".github/workflows/checks.yml"]),
+            ("dot-github arbitrary file", [".github/CODEOWNERS"]),
+            ("dot-github relative prefix", ["./.github/workflows/checks.yml"]),
+            ("dot-github glob", [".github/**"]),
+            ("dot-git prefix glob", [".git*"]),
+            ("recursive check glob", ["**/check_*.py"]),
+            ("root wildcard", ["**"]),
+            ("root star", ["*"]),
+            ("hidden dot wildcard", [".*"]),
+            ("tools policy wildcard", ["tools/**"]),
+            ("tools check script", ["tools/check_workflow_policy.py"]),
+            ("blank string entry", ["   "]),
+            ("empty allowed-files", []),
+        ]
+        for label, allowed_files in unsafe_cases:
+            with self.subTest(case=label):
+                files_yaml = "\n".join(f"      - '{item}'" for item in allowed_files)
+                safe_out = (
+                    "safe-outputs:\n"
+                    "  staged: true\n"
+                    "  create-pull-request:\n"
+                    "    draft: true\n"
+                    "    max: 1\n"
+                    + (f"    allowed-files:\n{files_yaml}\n" if allowed_files else "    allowed-files: []\n")
+                )
+                content = _valid_agentic_md().replace(
+                    "safe-outputs:\n  staged: true\n  noop:\n    report-as-issue: false\n",
+                    safe_out,
+                )
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"lab-sync.md": content})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(errors, f"Expected policy error for {label}")
+
+    def test_allows_safe_lab_sync_allowed_files_and_rejects_pr_activity_permissions(self):
+        import check_workflow_policy as cwp
+
+        safe_out = (
+            "safe-outputs:\n"
+            "  staged: true\n"
+            "  create-pull-request:\n"
+            "    draft: true\n"
+            "    max: 1\n"
+            "    allowed-files:\n"
+            "      - README.md\n"
+            "      - UPSTREAM.md\n"
+            "      - tools/readings.py\n"
+            "      - tools/upstream.sha256\n"
+            "      - PLBook/**\n"
+            "      - Labs/Evaluation.lean\n"
+            "      - Solutions/**\n"
+            "      - Exercises/**\n"
+        )
+        content = _valid_agentic_md().replace(
+            "safe-outputs:\n  staged: true\n  noop:\n    report-as-issue: false\n",
+            safe_out,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_workflows(
+                root,
+                {
+                    "lab-sync.md": content,
+                    "pr-activity.yml": "name: PR activity\non:\n  pull_request:\n    branches: [main]\npermissions: {}\njobs: {}\n",
+                },
+            )
+            self.assertEqual(cwp.check_repository(root), [])
+
+        # Non-empty permissions on pr-activity.yml must fail policy
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._write_workflows(
+                root,
+                {
+                    "pr-activity.yml": "name: PR activity\non:\n  pull_request:\n    branches: [main]\npermissions:\n  contents: read\njobs: {}\n",
+                },
+            )
+            errors = cwp.check_repository(root)
+            self.assertTrue(any("pr-activity.yml" in e and "permissions" in e for e in errors), errors)
+
+    def test_phase1b_repository_workflows_present_and_compliant(self):
+        wf_dir = ROOT / ".github" / "workflows"
+        expected_files = (
+            "checks.yml",
+            "upstream-drift.yml",
+            "pr-activity.yml",
+            "maintenance-status.yml",
+            "maintenance-dispatch.yml",
+            "lab-audit.md",
+            "lab-audit.lock.yml",
+            "maintenance-triage.md",
+            "maintenance-triage.lock.yml",
+            "lab-sync.md",
+            "lab-sync.lock.yml",
+        )
+        for name in expected_files:
+            with self.subTest(workflow=name):
+                self.assertTrue((wf_dir / name).is_file(), f"Missing workflow file: {name}")
+
+        # Verify maintenance-dispatch enforces maokami-pl-textbook slug and LABS_AI_MODE=manual skip
+        dispatch_text = (wf_dir / "maintenance-dispatch.yml").read_text(encoding="utf-8")
+        self.assertIn("maokami-pl-textbook", dispatch_text)
+        self.assertIn('"$ai_mode" = "manual"', dispatch_text)
+        self.assertIn("needs.pr_event.outputs.state_change == 'true'", dispatch_text)
+
+        # Verify maintenance-status defaults reconcile_dry_run and dry_run to true
+        status_text = (wf_dir / "maintenance-status.yml").read_text(encoding="utf-8")
+        self.assertIn("reconcile_dry_run:", status_text)
+        self.assertIn("cancel-in-progress: false", status_text)
+
 
 if __name__ == "__main__":
     unittest.main()
