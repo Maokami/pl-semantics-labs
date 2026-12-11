@@ -17,9 +17,8 @@ on:
         required: false
         default: false
         type: boolean
-  # Phase 3 activation (uncomment after manual pilot sign-off):
-  # schedule:
-  #   - cron: "17 2 1,16 * *"
+  schedule:
+    - cron: "17 2 1,16 * *"
   steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       with:
@@ -92,7 +91,7 @@ tools:
     read-only: true
     toolsets: [repos, issues]
 safe-outputs:
-  staged: true
+  staged: false
   threat-detection:
     engine:
       id: claude
@@ -143,9 +142,8 @@ tool to avoid duplicates, then propose at most one `[lab audit]` issue. Include:
 - the labs commit SHA, textbook release commit SHA, sheet path and line numbers,
 - an exact short quotation from `/tmp/gh-aw/audit-context/textbook-section-*.txt`,
 - the smallest concrete change that resolves the discrepancy, and
-- both audit key markers verbatim at the end of the issue body:
-  `` Audit key: `${{ needs.pre_activation.outputs.audit_key }}` ``
-  `<!-- lab-audit-key: ${{ needs.pre_activation.outputs.audit_key }} -->`
+- the audit key marker verbatim at the end of the issue body (do not use HTML comments):
+  Audit key: `${{ needs.pre_activation.outputs.audit_key }}`
 
 If no reproducible discrepancy is found, call `noop` and quote a brief phrase from the prepared
 textbook excerpt you verified for Session ${{ needs.pre_activation.outputs.session }}.

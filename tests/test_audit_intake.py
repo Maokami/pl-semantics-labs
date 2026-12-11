@@ -681,6 +681,75 @@ class AuditIntakeTests(unittest.TestCase):
         ai.collect_audit_history(api_read=api_infinite, now=NOW)
         self.assertEqual(len(capped_pages), 10)
 
+    def test_non_html_audit_key_marker_only_suppresses_duplicate(self):
+        import audit_intake as ai
+
+        labs_sha = "a" * 40
+        rel_sha = "b" * 40
+        key_s01 = hashlib.sha256(f"{labs_sha}:{rel_sha}:01".encode()).hexdigest()
+
+        issue_body = (
+            "Found wording mismatch in `Exercises/Session01.lean`.\n\n"
+            f"Audit key: `{key_s01}`\n"
+        )
+        self.assertNotIn("<!--", issue_body)
+
+        def api_non_html_only(path):
+            if "/issues?" in path:
+                return [
+                    {
+                        "number": 42,
+                        "title": "[lab audit] Session 01 wording mismatch",
+                        "user": {"login": "github-actions[bot]"},
+                        "author_association": "NONE",
+                        "body": issue_body,
+                    }
+                ]
+            return {"workflow_runs": [], "artifacts": [], "jobs": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_sessions(root)
+
+            skipped = ai.select_audit_work(
+                root=root,
+                requested_session="01",
+                force=False,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_non_html_only,
+            )
+            self.assertFalse(skipped["run"])
+            self.assertIn("already audited", skipped["reason"].lower())
+
+            other = ai.select_audit_work(
+                root=root,
+                requested_session="02",
+                force=False,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_non_html_only,
+            )
+            self.assertTrue(other["run"])
+            self.assertEqual(other["session"], "02")
+
+            forced = ai.select_audit_work(
+                root=root,
+                requested_session="01",
+                force=True,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_non_html_only,
+            )
+            self.assertTrue(forced["run"])
+            self.assertEqual(forced["session"], "01")
+
 
 if __name__ == "__main__":
     unittest.main()

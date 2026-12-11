@@ -378,6 +378,87 @@ class MaintenanceIntakeTests(unittest.TestCase):
         key_with, _ = mi.collect_queue_snapshot(REPO, 20, api_call=make_paginated_api(True))
         self.assertNotEqual(key_without, key_with)
 
+    def test_non_html_snapshot_link_marker_only_suppresses_duplicate(self):
+        import maintenance_intake as mi
+
+        board = {
+            "number": 11,
+            "title": "[maintenance] Repository status",
+            "state": "open",
+            "body": "Initial dashboard",
+            "user": {"login": "Maokami"},
+            "author_association": "OWNER",
+        }
+
+        initial = mi.evaluate_intake(
+            env={"GITHUB_EVENT_NAME": "schedule", "MAINTENANCE_ISSUE_NUMBER": "11"},
+            now=NOW,
+            repo=REPO,
+            api_call=_make_fake_api(board=board),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(initial["run"])
+        snap_key = initial["key"]
+
+        link_only_body = (
+            "## Advisory Triage\n\nNo open blockers.\n\n"
+            f"[Triage record](https://github.com/{REPO}/actions/runs/48741200161#maintenance-snapshot-{snap_key})\n"
+        )
+        self.assertNotIn("<!--", link_only_body)
+        board_link_only = {**board, "body": link_only_body}
+
+        for event_name in ("schedule", "workflow_dispatch", "issues"):
+            with self.subTest(event_name=event_name):
+                res_dup = mi.evaluate_intake(
+                    env={
+                        "GITHUB_EVENT_NAME": event_name,
+                        "MAINTENANCE_ISSUE_NUMBER": "11",
+                        "MAINTENANCE_DEBOUNCE_SECONDS": "0",
+                    },
+                    now=NOW,
+                    repo=REPO,
+                    api_call=_make_fake_api(board=board_link_only),
+                    sleep_fn=lambda _: None,
+                )
+                self.assertFalse(res_dup["run"])
+                self.assertIn("duplicate", res_dup["skip_reason"].lower())
+
+        # Queue change invalidates snapshot key even with link-only marker present
+        new_pr = {
+            "number": 13,
+            "title": "New PR",
+            "body": "",
+            "state": "open",
+            "draft": True,
+            "base": {"ref": "main"},
+            "head": {"sha": "deadbeef"},
+            "labels": [],
+            "html_url": f"https://github.com/{REPO}/pull/13",
+        }
+        res_changed = mi.evaluate_intake(
+            env={"GITHUB_EVENT_NAME": "schedule", "MAINTENANCE_ISSUE_NUMBER": "11"},
+            now=NOW,
+            repo=REPO,
+            api_call=_make_fake_api(board=board_link_only, open_prs=[new_pr]),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res_changed["run"])
+        self.assertNotEqual(res_changed["key"], snap_key)
+
+        # force=true overrides non-HTML link duplicate suppression
+        res_force = mi.evaluate_intake(
+            env={
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "MAINTENANCE_ISSUE_NUMBER": "11",
+                "MAINTENANCE_FORCE": "true",
+            },
+            now=NOW,
+            repo=REPO,
+            api_call=_make_fake_api(board=board_link_only),
+            sleep_fn=lambda _: None,
+        )
+        self.assertTrue(res_force["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

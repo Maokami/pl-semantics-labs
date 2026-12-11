@@ -92,17 +92,16 @@ tools:
     read-only: true
     toolsets: [repos, issues, pull_requests]
 safe-outputs:
-  staged: true
+  staged: false
   threat-detection:
     engine:
       id: claude
       model: haiku
   create-pull-request:
-    # Phase 3 (when switching staged: false after installing maokami-pl-textbook App):
-    # github-app:
-    #   client-id: ${{ vars.TEXTBOOK_APP_CLIENT_ID }}
-    #   private-key: ${{ secrets.TEXTBOOK_APP_PRIVATE_KEY }}
-    #   ignore-if-missing: true
+    github-app:
+      client-id: ${{ vars.TEXTBOOK_APP_CLIENT_ID }}
+      private-key: ${{ secrets.TEXTBOOK_APP_PRIVATE_KEY }}
+      ignore-if-missing: true
     draft: true
     max: 1
     title-prefix: "[lab sync] "

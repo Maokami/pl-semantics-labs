@@ -20,13 +20,12 @@ on:
         description: "Optional dashboard issue number overriding MAINTENANCE_ISSUE_NUMBER"
         required: false
         type: string
-  # Phase 3 activation (uncomment after manual pilot sign-off):
-  # schedule:
-  #   - cron: "17 1 * * *"
-  # issues:
-  #   types: [opened, edited, reopened, closed, labeled, unlabeled]
-  # issue_comment:
-  #   types: [created, edited, deleted]
+  schedule:
+    - cron: "17 1 * * *"
+  issues:
+    types: [opened, edited, reopened, closed, labeled, unlabeled]
+  issue_comment:
+    types: [created, edited, deleted]
   steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       with:
@@ -92,7 +91,7 @@ tools:
     read-only: true
     toolsets: [repos, issues, pull_requests, actions]
 safe-outputs:
-  staged: true
+  staged: false
   threat-detection:
     engine:
       id: claude
@@ -140,6 +139,5 @@ issue `#${{ needs.pre_activation.outputs.dashboard_number }}`) containing:
 Never merge PRs, close issues, edit comments, change labels, or invent maintainer approvals. If
 there is no actionable evidence or required context is missing, call `noop` and explain why.
 
-End the dashboard body with both snapshot markers verbatim:
-`<!-- maintenance-snapshot: ${{ needs.pre_activation.outputs.key }} -->`
+End the dashboard body with this exact snapshot link marker verbatim (do not use HTML comments):
 [Triage record](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}#maintenance-snapshot-${{ needs.pre_activation.outputs.key }})
