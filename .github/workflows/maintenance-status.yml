@@ -1,0 +1,85 @@
+name: Maintenance status
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Preview live status in Step Summary without updating the dashboard issue"
+        required: false
+        default: true
+        type: boolean
+      reconcile_dry_run:
+        description: "Preview reconciliation rerun decisions without calling Actions rerun API"
+        required: false
+        default: true
+        type: boolean
+  # Phase 3 activation (uncomment after manual pilot sign-off):
+  # schedule:
+  #   - cron: "43 * * * *"
+  # issues:
+  #   types: [opened, edited, reopened, closed, labeled, unlabeled]
+  # issue_comment:
+  #   types: [created, edited, deleted]
+permissions:
+  contents: read
+  issues: write
+  actions: write
+  pull-requests: read
+concurrency:
+  group: maintenance-status
+  cancel-in-progress: false
+jobs:
+  refresh:
+    name: Refresh live status
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+      pull-requests: read
+    steps:
+      # Always execute trusted main-branch code; never check out a PR head.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Update factual repository status ($0 AI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABS_AI_MODE: ${{ vars.LABS_AI_MODE }}
+          MAINTENANCE_ISSUE_NUMBER: ${{ vars.MAINTENANCE_ISSUE_NUMBER }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ] || [ "${DRY_RUN:-true}" = "false" ]; then
+            python3 tools/maintenance_status.py --apply
+          else
+            python3 tools/maintenance_status.py --dry-run
+          fi
+
+  reconcile:
+    name: Reconcile infra startup failures
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Reconcile transient infra failures (schedule/manual only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABS_AI_MODE: ${{ vars.LABS_AI_MODE }}
+          REPO_RECONCILE_DRY_RUN: ${{ vars.RECONCILE_DRY_RUN }}
+          INPUT_RECONCILE_DRY_RUN: ${{ inputs.reconcile_dry_run }}
+        run: |
+          if [ "${REPO_RECONCILE_DRY_RUN:-}" = "true" ]; then
+            export RECONCILE_DRY_RUN="true"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            export RECONCILE_DRY_RUN="${INPUT_RECONCILE_DRY_RUN:-true}"
+          else
+            export RECONCILE_DRY_RUN="${REPO_RECONCILE_DRY_RUN:-true}"
+          fi
+          python3 tools/automation_reconcile.py

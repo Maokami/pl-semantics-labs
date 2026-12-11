@@ -1,0 +1,168 @@
+name: Maintenance dispatch
+on:
+  workflow_run:
+    workflows: ["PR activity"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dispatch_status:
+        description: "Dispatch maintenance-status.yml"
+        required: false
+        default: true
+        type: boolean
+      dispatch_triage:
+        description: "Dispatch maintenance-triage.lock.yml (skipped when LABS_AI_MODE=manual)"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Preview dispatch decisions without calling the GitHub dispatches API"
+        required: false
+        default: true
+        type: boolean
+permissions: {}
+concurrency:
+  group: maintenance-dispatch-${{ github.event.workflow_run.head_repository.full_name || github.repository }}-${{ github.event.workflow_run.head_branch || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  pr_event:
+    name: Resolve PR activity event
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.path == '.github/workflows/pr-activity.yml' &&
+      github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      valid: ${{ steps.read.outputs.valid }}
+      number: ${{ steps.read.outputs.number }}
+      same_repo: ${{ steps.read.outputs.same_repo }}
+      state_change: ${{ steps.read.outputs.state_change }}
+      concurrency_key: ${{ steps.read.outputs.concurrency_key }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          persist-credentials: false
+      - id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 tools/pr_event.py
+
+  dispatch:
+    name: Dispatch maintenance workflows
+    needs: pr_event
+    # v0.4.1 single-owner dispatch: only a verified human PR lifecycle state_change
+    # (or an explicit manual workflow_dispatch) reaches the dispatch job.
+    if: >-
+      !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        (
+          needs.pr_event.result == 'success' &&
+          needs.pr_event.outputs.valid == 'true' &&
+          needs.pr_event.outputs.state_change == 'true' &&
+          github.event.workflow_run.actor.type == 'User'
+        )
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # No checkout, artifact download, PR text interpolation, or AI credentials.
+      - id: app_config
+        env:
+          CONFIGURED: ${{ vars.TEXTBOOK_APP_CLIENT_ID != '' && secrets.TEXTBOOK_APP_PRIVATE_KEY != '' }}
+        run: echo "configured=$CONFIGURED" >> "$GITHUB_OUTPUT"
+
+      - id: app
+        if: steps.app_config.outputs.configured == 'true'
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.TEXTBOOK_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TEXTBOOK_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-actions: write
+
+      - name: Verify GitHub App identity
+        if: steps.app.outcome == 'success'
+        env:
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          if [ "$APP_SLUG" != "maokami-pl-textbook" ]; then
+            echo "::error::Configured GitHub App slug '$APP_SLUG' does not match trusted 'maokami-pl-textbook'."
+            exit 1
+          fi
+
+      - name: Dispatch status and triage workflows
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          APP_CONFIGURED: ${{ steps.app_config.outputs.configured }}
+          LABS_AI_MODE: ${{ vars.LABS_AI_MODE }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DISPATCH_STATUS: ${{ inputs.dispatch_status }}
+          INPUT_DISPATCH_TRIAGE: ${{ inputs.dispatch_triage }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          PR_NUMBER: ${{ needs.pr_event.outputs.number }}
+          CONCURRENCY_KEY: ${{ needs.pr_event.outputs.concurrency_key }}
+        run: |
+          set -eu
+          ai_mode="${LABS_AI_MODE:-auto}"
+
+          if [ "$APP_CONFIGURED" != "true" ]; then
+            {
+              echo "### Maintenance dispatch (graceful fallback)"
+              echo ""
+              echo "- \`TEXTBOOK_APP_CLIENT_ID\` / \`TEXTBOOK_APP_PRIVATE_KEY\` are not configured for \`maokami-pl-textbook\`."
+              echo "- Falling back gracefully to \`GITHUB_TOKEN\` (note: runs dispatched by \`GITHUB_TOKEN\` do not trigger downstream \`workflow_run\` events)."
+              echo "- See \`docs/continuous-ai.md\` to attach the existing \`maokami-pl-textbook\` App to this repository."
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          want_status="true"
+          want_triage="true"
+          dry_run="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            want_status="${INPUT_DISPATCH_STATUS:-true}"
+            want_triage="${INPUT_DISPATCH_TRIAGE:-false}"
+            dry_run="${INPUT_DRY_RUN:-true}"
+          fi
+
+          if [ "$ai_mode" = "manual" ]; then
+            want_triage="false"
+            echo "- \`LABS_AI_MODE=manual\`: skipping \`maintenance-triage.lock.yml\` dispatch." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$dry_run" = "true" ]; then
+            {
+              echo "- **Dry run**: would dispatch status=\`$want_status\`, triage=\`$want_triage\` (key=\`${CONCURRENCY_KEY:-manual}\`)."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$want_status" = "true" ]; then
+            if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/maintenance-status.yml/dispatches" \
+              --method POST -f ref=main; then
+              echo "- Dispatched \`maintenance-status.yml\` (PR #${PR_NUMBER:-manual})." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- Warning: could not dispatch \`maintenance-status.yml\` with current token; scheduled refresh covers it." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [ "$want_triage" = "true" ]; then
+            if gh api "repos/$GITHUB_REPOSITORY/actions/workflows/maintenance-triage.lock.yml/dispatches" \
+              --method POST -f ref=main; then
+              echo "- Dispatched \`maintenance-triage.lock.yml\` (PR #${PR_NUMBER:-manual})." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- Warning: could not dispatch \`maintenance-triage.lock.yml\` with current token." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
