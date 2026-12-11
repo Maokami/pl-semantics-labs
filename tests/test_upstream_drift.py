@@ -147,6 +147,43 @@ class UpstreamDriftTests(unittest.TestCase):
             self.assertIn("pinned_file_sha", kinds)
             self.assertIn("legacy_url", kinds)
             self.assertIn("missing_anchor", kinds)
+            self.assertIn("reference_mismatch", kinds)
+
+    def test_detects_reference_mismatch_and_excludes_external_repo_commits(self):
+        import check_upstream_drift as cud
+
+        sha = "a" * 40
+        external_leroy_sha = "f" * 40
+        external_love_sha = "e" * 40
+        readme = (
+            "| 01 | Q | [§1.3 Evaluation judgments]"
+            "(https://maokami.github.io/programming-languages/chapter-01/#ch01-s4) "
+            "| [Exercise 01](Exercises/Session01.lean) |\n"
+        )
+        upstream_md = (
+            f"Snapshot `{sha}` verified.\n"
+            f"[Leroy](https://github.com/leanprover/LeroyCompilerVerificationCourse/tree/{external_leroy_sha})\n"
+            f"[LoVe](https://github.com/lean-forward/logical_verification_2026/blob/{external_love_sha}/lean/LoVe.lean)\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            raw_files = self._build_workspace(root, readme, upstream_md)
+
+            def fake_fetch(url: str) -> bytes:
+                if url.endswith("release.json"):
+                    return json.dumps({"source_commit": sha}).encode()
+                for rel, data in raw_files.items():
+                    if url.endswith(f"/{sha}/{rel}"):
+                        return data
+                if url == "https://maokami.github.io/programming-languages/chapter-01/":
+                    # Anchor exists, but cited Theorem 1.7 is absent!
+                    return b'<section><h2 id="ch01-s4">1.3 Evaluation judgments</h2><p>Theorem 1.9</p></section>'
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            report = cud.collect_drift_report(root, fetch=fake_fetch)
+            self.assertEqual(report["recorded_commits"], [sha])
+            self.assertEqual([f["kind"] for f in report["findings"]], ["reference_mismatch"])
+            self.assertIn("Theorem 1.7", report["findings"][0]["detail"])
 
     def test_issue_sync_idempotency_dry_run_update_and_resolution(self):
         import check_upstream_drift as cud
@@ -177,7 +214,15 @@ class UpstreamDriftTests(unittest.TestCase):
         def api_same_hash(method, path, payload=None):
             calls.append((method, path, payload))
             if method == "GET" and path.startswith("repos/") and "/issues?" in path:
-                return [{"number": 12, "title": "[upstream drift] Textbook updates", "body": body}]
+                return [
+                    {
+                        "number": 12,
+                        "title": "[upstream drift] Textbook updates",
+                        "user": {"login": "github-actions[bot]"},
+                        "author_association": "NONE",
+                        "body": body,
+                    }
+                ]
             raise AssertionError(f"Unexpected write: {method} {path}")
 
         action = cud.sync_drift_issue(report_with_drift, apply_issue=True, api_call=api_same_hash)
@@ -189,7 +234,15 @@ class UpstreamDriftTests(unittest.TestCase):
         def api_diff_hash(method, path, payload=None):
             calls.append((method, path, payload))
             if method == "GET":
-                return [{"number": 12, "title": "[upstream drift] Old", "body": "<!-- upstream-drift-hash: old -->"}]
+                return [
+                    {
+                        "number": 12,
+                        "title": "[upstream drift] Old",
+                        "user": {"login": "github-actions[bot]"},
+                        "author_association": "NONE",
+                        "body": "<!-- upstream-drift-hash: old -->",
+                    }
+                ]
             if method == "PATCH":
                 return {"number": 12}
             raise AssertionError(f"Unexpected call: {method} {path}")
@@ -220,7 +273,15 @@ class UpstreamDriftTests(unittest.TestCase):
         def api_resolve(method, path, payload=None):
             calls.append((method, path, payload))
             if method == "GET" and "/comments" not in path:
-                return [{"number": 12, "title": "[upstream drift] Old", "body": body}]
+                return [
+                    {
+                        "number": 12,
+                        "title": "[upstream drift] Old",
+                        "user": {"login": "github-actions[bot]"},
+                        "author_association": "NONE",
+                        "body": body,
+                    }
+                ]
             if method == "GET" and "/comments" in path:
                 return []
             if method == "POST" and "/comments" in path:
@@ -236,9 +297,23 @@ class UpstreamDriftTests(unittest.TestCase):
 
         def api_already_resolved(method, path, payload=None):
             if method == "GET" and "/comments" not in path:
-                return [{"number": 12, "title": "[upstream drift] Old", "body": body}]
+                return [
+                    {
+                        "number": 12,
+                        "title": "[upstream drift] Old",
+                        "user": {"login": "github-actions[bot]"},
+                        "author_association": "NONE",
+                        "body": body,
+                    }
+                ]
             if method == "GET" and "/comments" in path:
-                return [{"body": f"Done\n{resolved_marker}"}]
+                return [
+                    {
+                        "user": {"login": "github-actions[bot]"},
+                        "author_association": "NONE",
+                        "body": f"Done\n{resolved_marker}",
+                    }
+                ]
             raise AssertionError(f"Unexpected write: {method} {path}")
 
         self.assertEqual(
@@ -251,6 +326,48 @@ class UpstreamDriftTests(unittest.TestCase):
             cud.sync_drift_issue(clean_report, apply_issue=True, api_call=lambda m, p, d=None: []),
             "clean",
         )
+
+    def test_sync_drift_issue_ignores_pull_requests_and_untrusted_spoofed_issues(self):
+        import check_upstream_drift as cud
+
+        report_with_drift = {
+            "release_commit": "c" * 40,
+            "recorded_commits": ["1" * 40],
+            "pinned_files": [],
+            "readings": [],
+            "findings": [{"kind": "pinned_file_sha", "target": "PLBook/IMP/Language.lean", "detail": "differs"}],
+            "drift_hash": "deadbeef" * 8,
+        }
+        body = cud.render_markdown(report_with_drift)
+        calls = []
+
+        def api_pr_and_spoof(method, path, payload=None):
+            calls.append((method, path, payload))
+            if method == "GET":
+                return [
+                    {
+                        "number": 91,
+                        "title": "[upstream drift] PR pretending to be tracking issue",
+                        "user": {"login": "Maokami"},
+                        "author_association": "OWNER",
+                        "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/91"},
+                        "body": body,
+                    },
+                    {
+                        "number": 92,
+                        "title": "[upstream drift] External spoofed issue",
+                        "user": {"login": "outsider"},
+                        "author_association": "NONE",
+                        "body": body,
+                    },
+                ]
+            if method == "POST":
+                return {"number": 93}
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        action = cud.sync_drift_issue(report_with_drift, apply_issue=True, api_call=api_pr_and_spoof)
+        self.assertEqual(action, "created")
+        self.assertTrue(any(m == "POST" and p.endswith("/issues") for m, p, _ in calls))
 
     def test_extract_evaluation_excerpt_raises_without_occurs(self):
         import check_upstream_drift as cud

@@ -1,6 +1,8 @@
 """Unit tests for tools/check_workflow_locks.py and tools/check_workflow_policy.py."""
 
+from decimal import Decimal
 from pathlib import Path
+import random
 import subprocess
 import sys
 import tempfile
@@ -270,7 +272,7 @@ class WorkflowPolicyTests(unittest.TestCase):
                 root,
                 {
                     "lab-audit.md": _valid_agentic_md(
-                        engine_block="engine:\n  id: claude\n  model: sonnet\n  args: ['--max-budget-usd=2.00']",
+                        engine_block="engine:\n  id: claude\n  model: sonnet\n  args: ['--verbose', '--max-budget-usd=2.00']",
                         limits_block="max-turns: 50\nmax-ai-credits: 100\ntimeout-minutes: 30",
                     )
                 },
@@ -305,29 +307,104 @@ class WorkflowPolicyTests(unittest.TestCase):
 
         self.assertEqual(cwp.check_repository(ROOT), [])
 
-    @unittest.skipUnless(HAS_HYPOTHESIS, "hypothesis not installed in this Python environment")
-    def test_hypothesis_budget_boundary(self):
+    def test_rejects_duplicate_and_non_finite_budget_flags(self):
         import check_workflow_policy as cwp
 
-        @settings(max_examples=50, derandomize=True)
-        @given(
-            budget=st.decimals(min_value="0.01", max_value="5.00", places=2),
-            turns=st.integers(min_value=1, max_value=80),
-            credits=st.integers(min_value=1, max_value=150),
-        )
-        def prop(budget, turns, credits):
+        cases = [
+            (
+                "duplicate budget flags",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', '0.50', '--max-budget-usd', '999.00']",
+            ),
+            (
+                "duplicate equals budget flags",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd=0.50', '--max-budget-usd=0.50']",
+            ),
+            (
+                "NaN budget",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', 'NaN']",
+            ),
+            (
+                "sNaN budget",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', 'sNaN']",
+            ),
+            (
+                "Infinity budget",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', 'Infinity']",
+            ),
+            (
+                "negative Infinity budget",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', '-Infinity']",
+            ),
+            (
+                "dangling budget flag without value",
+                "engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd']",
+            ),
+        ]
+        for label, engine_block in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    self._write_workflows(root, {"lab-audit.md": _valid_agentic_md(engine_block=engine_block)})
+                    errors = cwp.check_repository(root)
+                    self.assertTrue(errors, f"Expected policy error for {label}")
+
+    def test_budget_turns_credits_boundary_sweep(self):
+        import check_workflow_policy as cwp
+
+        def check_combo(budget_str: str, turns: int, credits: int) -> None:
             content = _valid_agentic_md(
-                engine_block=f"engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', '{budget}']",
+                engine_block=f"engine:\n  id: claude\n  model: haiku\n  args: ['--max-budget-usd', '{budget_str}']",
                 limits_block=f"max-turns: {turns}\nmax-ai-credits: {credits}\ntimeout-minutes: 12",
             )
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 self._write_workflows(root, {"lab-audit.md": content})
                 errors = cwp.check_repository(root)
-                expected_ok = (float(budget) <= 2.00) and (turns <= 50) and (credits <= 100)
-                self.assertEqual(len(errors) == 0, expected_ok)
+                budget_dec = Decimal(budget_str)
+                expected_ok = (
+                    budget_dec.is_finite()
+                    and Decimal("0") < budget_dec <= Decimal("2.00")
+                    and 1 <= turns <= 50
+                    and 1 <= credits <= 100
+                )
+                self.assertEqual(
+                    len(errors) == 0,
+                    expected_ok,
+                    f"budget={budget_str}, turns={turns}, credits={credits}, errors={errors}",
+                )
 
-        prop()
+        # Deterministic critical boundary grid (always runs without optional deps)
+        for budget_str in ("-1.00", "0", "0.00", "0.01", "1.99", "2.00", "2.01", "5.00"):
+            check_combo(budget_str, 16, 25)
+        for turns in (0, 1, 50, 51):
+            check_combo("0.50", turns, 25)
+        for credits in (0, 1, 100, 101):
+            check_combo("0.50", 16, credits)
+
+        # Seeded pseudo-random property sweep (seed=20261211)
+        rng = random.Random(20261211)
+        for _ in range(50):
+            cents = rng.randint(0, 500)
+            budget_str = f"{cents // 100}.{cents % 100:02d}"
+            turns = rng.randint(0, 80)
+            credits = rng.randint(0, 150)
+            check_combo(budget_str, turns, credits)
+
+        if HAS_HYPOTHESIS:
+            @settings(max_examples=50, derandomize=True, deadline=None)
+            @given(
+                budget=st.decimals(min_value="0.01", max_value="5.00", places=2),
+                turns=st.integers(min_value=1, max_value=80),
+                credits=st.integers(min_value=1, max_value=150),
+            )
+            def prop(budget, turns, credits):
+                check_combo(str(budget), turns, credits)
+
+            prop()
+
+    def test_upstream_drift_workflow_applies_issues_on_schedule(self):
+        wf_text = (ROOT / ".github" / "workflows" / "upstream-drift.yml").read_text(encoding="utf-8")
+        self.assertIn('"$GITHUB_EVENT_NAME" = "schedule"', wf_text)
 
 
 if __name__ == "__main__":

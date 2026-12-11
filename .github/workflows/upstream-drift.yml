@@ -30,7 +30,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          if [ "${DRY_RUN:-true}" = "false" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "${DRY_RUN:-true}" = "false" ]; then
             python3 tools/check_upstream_drift.py --apply-issue
           else
             python3 tools/check_upstream_drift.py --dry-run

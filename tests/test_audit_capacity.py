@@ -116,6 +116,7 @@ class AuditCapacityTests(unittest.TestCase):
                 }
             raise AssertionError(f"Unexpected path: {path}")
 
+        self.assertTrue(ac.infra_start_failure(102, read=fake_read))
         reason = ac.hold_reason(_base_env(), NOW, read=fake_read)
         self.assertIsNone(reason)
 
@@ -227,49 +228,159 @@ class AuditCapacityTests(unittest.TestCase):
 
         self.assertIsNone(ac.hold_reason(_base_env(), NOW, read=fake_read))
 
-    def test_rerun_attempt_counts_bot_and_ignores_human(self):
+    def test_rerun_attempt_uses_attempt_scoped_jobs_and_exempts_human_rerun(self):
         import audit_capacity as ac
 
-        def fake_read(path):
-            if "/runs?" in path:
-                return {
-                    "workflow_runs": [
-                        {
-                            "id": 401,
-                            "created_at": "2026-12-11T01:00:00Z",
-                            "updated_at": "2026-12-11T05:00:00Z",
-                            "conclusion": "success",
-                            "status": "completed",
-                            "head_sha": "other",
-                            "event": "schedule",
-                            "actor": {"login": "github-actions[bot]"},
-                            "run_attempt": 2,
-                        }
-                    ]
-                }
-            if path.endswith("/attempts/2"):
-                return {"triggering_actor": {"login": "github-actions[bot]"}}
-            if "/jobs" in path:
-                return {
-                    "jobs": [
-                        {
-                            "name": "agent",
-                            "conclusion": "success",
-                            "steps": [
-                                {
-                                    "name": "Execute Claude Code CLI",
-                                    "conclusion": "success",
-                                    "started_at": "2026-12-11T03:00:00Z",
-                                }
-                            ],
-                        }
-                    ]
-                }
-            raise AssertionError(f"Unexpected path: {path}")
+        def build_reader(attempt2_actor: str):
+            requested_paths: list[str] = []
 
-        reason = ac.hold_reason(_base_env(AUDIT_DAILY_LIMIT="2"), NOW, read=fake_read)
+            def fake_read(path):
+                requested_paths.append(path)
+                if "/runs?" in path:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": 401,
+                                "created_at": "2026-12-10T23:00:00Z",
+                                "updated_at": "2026-12-11T05:00:00Z",
+                                "conclusion": "success",
+                                "status": "completed",
+                                "head_sha": "other",
+                                "event": "schedule",
+                                "actor": {"login": "github-actions[bot]"},
+                                "run_attempt": 2,
+                            }
+                        ]
+                    }
+                if path.endswith("/runs/401/attempts/2"):
+                    return {"triggering_actor": {"login": attempt2_actor}}
+                if "/runs/401/attempts/1/jobs" in path:
+                    return {
+                        "jobs": [
+                            {
+                                "name": "agent",
+                                "conclusion": "success",
+                                "steps": [
+                                    {
+                                        "name": "Execute Claude Code CLI",
+                                        "conclusion": "success",
+                                        "started_at": "2026-12-10T23:02:00Z",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                if "/runs/401/attempts/2/jobs" in path or "/runs/401/jobs" in path:
+                    # /runs/{id}/jobs returns latest attempt (attempt 2, today) per GitHub REST API.
+                    return {
+                        "jobs": [
+                            {
+                                "name": "agent",
+                                "conclusion": "success",
+                                "steps": [
+                                    {
+                                        "name": "Execute Claude Code CLI",
+                                        "conclusion": "success",
+                                        "started_at": "2026-12-11T05:00:00Z",
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                raise AssertionError(f"Unexpected path: {path}")
+
+            return fake_read, requested_paths
+
+        # Human rerun today of yesterday's scheduled run -> 0 automatic runs today
+        human_reader, human_paths = build_reader("Maokami")
+        self.assertIsNone(ac.hold_reason(_base_env(AUDIT_DAILY_LIMIT="1"), NOW, read=human_reader))
+        self.assertFalse(any("/runs/401/jobs" in p for p in human_paths), human_paths)
+        self.assertTrue(any("/runs/401/attempts/1/jobs" in p for p in human_paths), human_paths)
+
+        # Bot rerun today of yesterday's scheduled run -> exactly 1 automatic run today (not 2)
+        bot_reader, bot_paths = build_reader("github-actions[bot]")
+        self.assertIsNone(ac.hold_reason(_base_env(AUDIT_DAILY_LIMIT="2"), NOW, read=bot_reader))
+        self.assertFalse(any("/runs/401/jobs" in p for p in bot_paths), bot_paths)
+        reason = ac.hold_reason(_base_env(AUDIT_DAILY_LIMIT="1"), NOW, read=bot_reader)
         self.assertIsNotNone(reason)
         self.assertIn("daily automatic run limit", reason.lower())
+
+    def test_pre_activation_select_session_failure_does_not_hold_but_agent_failure_does(self):
+        import audit_capacity as ac
+
+        def make_failure_reader(jobs):
+            def fake_read(path):
+                if "/runs?" in path:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": 999,
+                                "created_at": "2026-12-11T11:30:00Z",
+                                "updated_at": "2026-12-11T11:31:00Z",
+                                "conclusion": "failure",
+                                "status": "completed",
+                                "head_sha": "abc123",
+                                "html_url": "https://github.com/Maokami/pl-semantics-labs/actions/runs/999",
+                                "event": "workflow_dispatch",
+                                "actor": {"login": "Maokami"},
+                                "run_attempt": 1,
+                            }
+                        ]
+                    }
+                if "/runs/999/jobs" in path or "/runs/999/attempts/1/jobs" in path:
+                    return {"jobs": jobs}
+                raise AssertionError(f"Unexpected path: {path}")
+
+            return fake_read
+
+        # Invalid manual input (session="99") fails only pre_activation/Select audit session
+        intake_failure_jobs = [
+            {
+                "name": "pre_activation",
+                "conclusion": "failure",
+                "steps": [
+                    {"name": "Check audit capacity", "conclusion": "success"},
+                    {"name": "Select audit session", "conclusion": "failure"},
+                ],
+            },
+            {"name": "agent", "conclusion": "skipped", "steps": []},
+        ]
+        manual_env = _base_env(
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_ACTOR="Maokami",
+            AUDIT_FORCE="false",
+        )
+        self.assertIsNone(ac.hold_reason(manual_env, NOW, read=make_failure_reader(intake_failure_jobs)))
+        self.assertIsNone(ac.hold_reason(_base_env(), NOW, read=make_failure_reader(intake_failure_jobs)))
+
+        # Agent failure (e.g., Prepare audit context) MUST still trigger 24-hour hold
+        agent_prep_failure_jobs = [
+            {
+                "name": "pre_activation",
+                "conclusion": "success",
+                "steps": [{"name": "Select audit session", "conclusion": "success"}],
+            },
+            {
+                "name": "agent",
+                "conclusion": "failure",
+                "steps": [{"name": "Prepare audit context", "conclusion": "failure"}],
+            },
+        ]
+        reason = ac.hold_reason(manual_env, NOW, read=make_failure_reader(agent_prep_failure_jobs))
+        self.assertIsNotNone(reason)
+        self.assertIn("24 hours", reason)
+
+        # Unexpected failure in another pre_activation step still triggers fail-safe 24-hour hold
+        other_pre_failure_jobs = [
+            {
+                "name": "pre_activation",
+                "conclusion": "failure",
+                "steps": [{"name": "Upload audit intake artifact", "conclusion": "failure"}],
+            }
+        ]
+        reason_other = ac.hold_reason(manual_env, NOW, read=make_failure_reader(other_pre_failure_jobs))
+        self.assertIsNotNone(reason_other)
+        self.assertIn("24 hours", reason_other)
 
 
 if __name__ == "__main__":
