@@ -524,6 +524,163 @@ class AuditIntakeTests(unittest.TestCase):
             )
             self.assertFalse(trusted["run"])
 
+    def test_paginates_run_history_within_30_day_retention_window(self):
+        import audit_intake as ai
+
+        labs_sha = "a" * 40
+        rel_sha = "b" * 40
+        key = hashlib.sha256(f"{labs_sha}:{rel_sha}:01".encode()).hexdigest()
+        seen_paths: list[str] = []
+
+        page1_skipped = [
+            {
+                "id": 2000 - i,
+                "status": "completed",
+                "conclusion": "skipped",
+                "created_at": f"2026-12-{(i % 10) + 1:02d}T02:20:00Z",
+            }
+            for i in range(100)
+        ]
+        page2_noop_audit = [
+            {
+                "id": 1500,
+                "status": "completed",
+                "conclusion": "success",
+                "created_at": "2026-11-20T02:20:00Z",
+            }
+        ]
+
+        def api_paginated(path):
+            seen_paths.append(path)
+            if "/issues?" in path:
+                return []
+            if "/runs?" in path:
+                if path.endswith("&page=2"):
+                    return {"workflow_runs": page2_noop_audit}
+                return {"workflow_runs": page1_skipped}
+            if "/runs/1500/artifacts" in path:
+                return {
+                    "artifacts": [
+                        {
+                            "name": f"lab-audit-s01-rel-{rel_sha[:12]}-key-{key}",
+                            "expired": False,
+                        }
+                    ]
+                }
+            if "/runs/1500/jobs" in path:
+                return {"jobs": [{"name": "agent", "conclusion": "success"}]}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        history = ai.collect_audit_history(api_read=api_paginated, now=NOW)
+        self.assertIn(key, history["audited_keys"])
+        self.assertTrue(
+            any("/runs?" in p and "per_page=100" in p and "page=2" in p for p in seen_paths),
+            seen_paths,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_sessions(root)
+            decision = ai.select_audit_work(
+                root=root,
+                requested_session="01",
+                force=False,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_paginated,
+            )
+            self.assertFalse(decision["run"])
+            self.assertIn("already audited", decision["reason"].lower())
+
+    def test_run_history_pagination_stops_past_31_day_cutoff_and_caps_pages(self):
+        import audit_intake as ai
+
+        # Case 1: Page 1 reaches runs older than 31 days -> stops before requesting page 2.
+        pages_past_cutoff: list[str] = []
+        page1_with_old = [
+            {
+                "id": 3000 - i,
+                "status": "completed",
+                "conclusion": "skipped",
+                "created_at": "2026-12-01T00:00:00Z" if i < 99 else "2026-11-09T00:00:00Z",
+            }
+            for i in range(100)
+        ]
+
+        def api_past_cutoff(path):
+            if "/issues?" in path:
+                return []
+            if "/runs?" in path:
+                pages_past_cutoff.append(path)
+                return {"workflow_runs": page1_with_old}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        ai.collect_audit_history(api_read=api_past_cutoff, now=NOW)
+        self.assertEqual(len(pages_past_cutoff), 1)
+
+        # Case 2: Exact 100 runs on page 1 + empty page 2 + malformed/missing created_at + duplicate shifted id.
+        shifted = {
+            "id": 4001,
+            "status": "completed",
+            "conclusion": "skipped",
+            "created_at": "not-a-timestamp",
+        }
+        empty_p2_pages: list[str] = []
+
+        def api_empty_p2(path):
+            if "/issues?" in path:
+                return []
+            if "/runs?" in path:
+                empty_p2_pages.append(path)
+                if path.endswith("&page=1"):
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": 4100 - i,
+                                "status": "completed",
+                                "conclusion": "skipped",
+                                "created_at": "" if i == 0 else "2026-12-05T00:00:00Z",
+                            }
+                            for i in range(99)
+                        ]
+                        + [shifted]
+                    }
+                if path.endswith("&page=2"):
+                    return {"workflow_runs": [shifted] + [{"id": 3999 - i, "status": "completed", "conclusion": "skipped", "created_at": "2026-12-04T00:00:00Z"} for i in range(99)]}
+                return {"workflow_runs": []}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        ai.collect_audit_history(api_read=api_empty_p2, now=NOW)
+        self.assertEqual(len(empty_p2_pages), 3)
+
+        # Case 3: Safety cap stops after 10 pages even when all runs stay within 30 days.
+        capped_pages: list[str] = []
+
+        def api_infinite(path):
+            if "/issues?" in path:
+                return []
+            if "/runs?" in path:
+                capped_pages.append(path)
+                page_num = int(path.rsplit("page=", 1)[1])
+                base_id = 50000 - page_num * 100
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": base_id - i,
+                            "status": "completed",
+                            "conclusion": "skipped",
+                            "created_at": "2026-12-10T00:00:00Z",
+                        }
+                        for i in range(100)
+                    ]
+                }
+            raise AssertionError(f"Unexpected path: {path}")
+
+        ai.collect_audit_history(api_read=api_infinite, now=NOW)
+        self.assertEqual(len(capped_pages), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

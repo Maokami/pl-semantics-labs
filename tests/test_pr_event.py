@@ -201,11 +201,64 @@ class PrEventTests(unittest.TestCase):
         self.assertEqual(self._run_outputs(FakeApi(push, [moved], producer_runs=[opening, push]))["state_change"], "true")
         self.assertEqual(self._run_outputs(FakeApi(opening, [moved], producer_runs=[opening, push]))["valid"], "false")
 
-        # Unfinished earlier run keeps undecided; failed earlier run hands over.
-        in_prog = make_run(6, created_at="2026-12-11T00:00:41Z", updated_at="2026-12-11T00:00:45Z", status="in_progress", conclusion=None)
+        # Unfinished earlier run on the same head SHA keeps undecided; failed earlier run hands over.
+        in_prog_same = make_run(
+            6,
+            head_sha=OTHER,
+            created_at="2026-12-11T00:00:41Z",
+            updated_at="2026-12-11T00:00:45Z",
+            status="in_progress",
+            conclusion=None,
+        )
         failed = make_run(6, created_at="2026-12-11T00:00:41Z", updated_at="2026-12-11T00:00:45Z", conclusion="failure")
-        self.assertEqual(self._run_outputs(FakeApi(push, [moved], producer_runs=[in_prog, push]))["state_change"], "false")
+        self.assertEqual(self._run_outputs(FakeApi(push, [moved], producer_runs=[in_prog_same, push]))["state_change"], "false")
         self.assertEqual(self._run_outputs(FakeApi(push, [moved], producer_runs=[failed, push]))["state_change"], "true")
+
+    def test_unfinished_stale_sha_opened_does_not_block_newer_synchronize(self):
+        import pr_event
+
+        opened_at = "2026-12-11T00:00:40Z"
+        stale_opened = make_run(
+            6,
+            head_sha=SHA,
+            created_at="2026-12-11T00:00:41Z",
+            updated_at="2026-12-11T00:00:45Z",
+            status="in_progress",
+            conclusion=None,
+        )
+        sync_run = make_run(
+            7,
+            head_sha=OTHER,
+            created_at="2026-12-11T00:00:50Z",
+            updated_at="2026-12-11T00:01:05Z",
+            status="completed",
+            conclusion="success",
+        )
+        moved = make_pull(
+            created_at=opened_at,
+            head={"sha": OTHER, "ref": "feat/lab04", "repo": {"id": 1, "full_name": REPO}},
+        )
+
+        # Stale-SHA unfinished opened run must NOT block current-SHA completed synchronize run.
+        self.assertEqual(pr_event.owner([stale_opened, sync_run], sync_run, moved)["id"], 7)
+        result = self._run_outputs(FakeApi(sync_run, [moved], producer_runs=[stale_opened, sync_run]))
+        self.assertEqual(result["valid"], "true")
+        self.assertEqual(result["state_change"], "true")
+
+        # Same-SHA unfinished earlier run still blocks later completed run on that SHA.
+        same_sha_in_prog = make_run(
+            8,
+            head_sha=OTHER,
+            created_at="2026-12-11T00:00:48Z",
+            updated_at="2026-12-11T00:00:55Z",
+            status="in_progress",
+            conclusion=None,
+        )
+        self.assertIsNone(pr_event.owner([stale_opened, same_sha_in_prog, sync_run], sync_run, moved))
+        blocked = self._run_outputs(
+            FakeApi(sync_run, [moved], producer_runs=[stale_opened, same_sha_in_prog, sync_run])
+        )
+        self.assertEqual(blocked["state_change"], "false")
 
     def test_v041_merge_close_does_not_supersede_opening_run(self):
         import pr_event

@@ -178,8 +178,8 @@ def _glob_to_regex(pattern: str) -> re.Pattern[str]:
 
 def _normalize_allowed_pattern(pattern: str) -> str | None:
     """Normalize an allowed-files pattern or return None if syntactically unsafe."""
-    raw = pattern.strip().replace("\\", "/")
-    if not raw or "{" in raw or "}" in raw:
+    raw = pattern.strip()
+    if not raw or "\\" in raw or "{" in raw or "}" in raw:
         return None
     if any(seg == ".." for seg in raw.split("/")):
         return None
@@ -200,19 +200,12 @@ def _pattern_matches_protected_path(pattern: str, probe: str) -> bool:
     stripped = norm
     while stripped.startswith("**/"):
         stripped = stripped[3:]
-    if stripped in {"", "*", "**", ".*", ".**"}:
-        return True
-    if stripped == ".github" or stripped.startswith(".github/"):
-        return True
-    if stripped == "tools" or stripped.startswith("tools/"):
+    first_seg = stripped.split("/", 1)[0]
+    first_seg_regex = _glob_to_regex(first_seg)
+    if first_seg_regex.match(".github") or first_seg_regex.match("tools"):
         return True
 
-    regex = _glob_to_regex(norm)
-    if regex.match(probe):
-        return True
-    if "/" not in norm and (regex.match(".github") or regex.match("tools")):
-        return True
-    return False
+    return bool(_glob_to_regex(norm).match(probe))
 
 
 def _check_safe_outputs_pr_files(fm: dict[Any, Any], prefix: str, errors: list[str]) -> None:

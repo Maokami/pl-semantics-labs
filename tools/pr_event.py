@@ -141,14 +141,17 @@ def owner(
     """Return the unique PR activity run that owns a lifecycle event (v0.4.1 rule).
 
     A failed run or a run superseded by a push hands off ownership once to the
-    next run of the same head. An unfinished earlier run keeps ownership
-    undecided so later runs never carry the event twice.
+    next run of the same head. An unfinished earlier run on the same head SHA
+    keeps ownership undecided so later runs never carry the event twice, while
+    an unfinished earlier run on a stale SHA does not block a newer head SHA.
     """
     for index, candidate in enumerate(runs):
         if candidate["id"] == run["id"]:
             return candidate
         if candidate.get("status") != "completed":
-            return None
+            if candidate.get("head_sha") == run.get("head_sha"):
+                return None
+            continue
         if candidate.get("conclusion") == "success" and not superseded(
             candidate, runs[index + 1 :], pr
         ):

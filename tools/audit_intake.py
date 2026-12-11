@@ -18,6 +18,9 @@ from check_upstream_drift import fetch_release_commit, is_trusted_issue
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "Maokami/pl-semantics-labs"
 WORKFLOW_FILE = "lab-audit.lock.yml"
+RUNS_PER_PAGE = 100
+MAX_RUN_PAGES = 10
+RUN_HISTORY_LOOKBACK = timedelta(days=31)
 WATCHED_WORKBOOK_PATHS = (
     "Exercises",
     "Solutions",
@@ -106,10 +109,56 @@ def _agent_job_succeeded(run_id: int, api_read: Callable[[str], Any], repo: str)
     )
 
 
+def _parse_timestamp(value: str) -> datetime | None:
+    """Parse an ISO-8601 UTC GitHub timestamp, returning None if absent or malformed."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _list_workflow_runs(
+    *,
+    api_read: Callable[[str], Any],
+    repo: str,
+    now: datetime,
+    per_page: int = RUNS_PER_PAGE,
+    max_pages: int = MAX_RUN_PAGES,
+) -> list[dict[str, Any]]:
+    """Fetch paginated lab-audit runs covering the 30-day artifact retention window."""
+    cutoff = now.astimezone(timezone.utc) - RUN_HISTORY_LOOKBACK
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[Any] = set()
+    for page in range(1, max_pages + 1):
+        payload = api_read(
+            f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs"
+            f"?per_page={per_page}&page={page}"
+        )
+        raw_runs = payload.get("workflow_runs", []) if isinstance(payload, dict) else []
+        if not raw_runs:
+            break
+        reached_cutoff = False
+        for run in raw_runs:
+            created = _parse_timestamp(str(run.get("created_at") or ""))
+            if created is not None and created < cutoff:
+                reached_cutoff = True
+            run_id = run.get("id")
+            if run_id in seen_ids:
+                continue
+            seen_ids.add(run_id)
+            collected.append(run)
+        if len(raw_runs) < per_page or reached_cutoff:
+            break
+    return collected
+
+
 def collect_audit_history(
     *,
     api_read: Callable[[str], Any] = gh_api_get,
     repo: str = REPO,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Inspect [lab audit] issues and recent successful runs for audited keys and recency."""
     audited_keys: set[str] = set()
@@ -131,10 +180,8 @@ def collect_audit_history(
                 if key:
                     audited_keys.add(key)
 
-    runs_payload = api_read(
-        f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=30"
-    )
-    runs = runs_payload.get("workflow_runs", []) if isinstance(runs_payload, dict) else []
+    reference_time = now if now is not None else datetime.now(timezone.utc)
+    runs = _list_workflow_runs(api_read=api_read, repo=repo, now=reference_time)
     for run in runs:
         if run.get("status") != "completed" or run.get("conclusion") != "success":
             continue
@@ -212,7 +259,11 @@ def select_audit_work(
                     f"{', '.join(sessions)} with matching Exercises/ and Solutions/ files."
                 ),
             }
-        history = {"audited_keys": set()} if force else collect_audit_history(api_read=api_read, repo=repo)
+        history = (
+            {"audited_keys": set()}
+            if force
+            else collect_audit_history(api_read=api_read, repo=repo, now=now)
+        )
         audit_key = compute_audit_key(labs_head_sha, textbook_release_sha, session)
         if not force and audit_key in history["audited_keys"]:
             return {
@@ -238,7 +289,7 @@ def select_audit_work(
             "trigger_reason": "manual session dispatch" + (" (forced)" if force else ""),
         }
 
-    history = collect_audit_history(api_read=api_read, repo=repo)
+    history = collect_audit_history(api_read=api_read, repo=repo, now=now)
     rel_prefix = textbook_release_sha[:12]
     audited_releases = history["audited_releases_by_session"]
 
