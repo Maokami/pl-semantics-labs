@@ -1,6 +1,7 @@
 """Validate deterministic security and budget policies across GitHub workflows."""
 
 from decimal import Decimal, InvalidOperation
+import fnmatch
 from pathlib import Path
 import sys
 from typing import Any
@@ -13,6 +14,19 @@ MAX_BUDGET_USD = Decimal("2.00")
 MAX_TURNS_LIMIT = 50
 MAX_AI_CREDITS_LIMIT = 100
 ALLOWED_READ_ONLY_PERMISSIONS = frozenset({"read", "none"})
+PROTECTED_PR_PROBE_PATHS = (
+    ".github/workflows/checks.yml",
+    ".github/workflows/lab-sync.md",
+    ".github/aw/actions-lock.json",
+    "tools/check_workflow_policy.py",
+    "tools/check_workflow_locks.py",
+    "tools/check_labs.py",
+    "tools/audit_capacity.py",
+    "tools/pr_event.py",
+    "tools/maintenance_status.py",
+    "tools/maintenance_intake.py",
+    "tools/automation_reconcile.py",
+)
 
 
 def _extract_triggers(doc: dict[Any, Any]) -> set[str]:
@@ -103,6 +117,58 @@ def _check_positive_int_limit(
         errors.append(f"{prefix}: {field}={value} exceeds policy maximum {maximum}")
 
 
+def _pattern_matches_protected_path(pattern: str, probe: str) -> bool:
+    """Return True if a glob/path pattern could match a protected workflow or policy file."""
+    norm = pattern.strip()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
+    if not norm:
+        return True
+    if norm in {"*", "**", "**/*", ".*", ".**"}:
+        return True
+    if norm == ".github" or norm.startswith(".github/"):
+        return True
+    if norm.startswith("tools/check_") or norm in {"tools/*", "tools/**", "tools"}:
+        return True
+    if fnmatch.fnmatch(probe, norm):
+        return True
+    # Also check prefix globbing like '.git*' or '**/check_*.py'
+    if "/" not in norm and fnmatch.fnmatch(probe.split("/", 1)[0], norm):
+        return True
+    if norm.startswith("**/") and fnmatch.fnmatch(probe.rsplit("/", 1)[-1], norm[3:]):
+        return True
+    return False
+
+
+def _check_safe_outputs_pr_files(fm: dict[Any, Any], prefix: str, errors: list[str]) -> None:
+    """Ensure PR-creating safe-outputs restrict allowed-files away from .github/ and policy tools."""
+    safe_outputs = fm.get("safe-outputs")
+    if not isinstance(safe_outputs, dict):
+        return
+    for key in ("create-pull-request", "push-to-pull-request-branch"):
+        cfg = safe_outputs.get(key)
+        if not isinstance(cfg, dict):
+            continue
+        allowed = cfg.get("allowed-files")
+        if not isinstance(allowed, list) or not allowed:
+            errors.append(f"{prefix}: safe-outputs.{key}.allowed-files must be a non-empty list")
+            continue
+        for entry in allowed:
+            if not isinstance(entry, str) or not entry.strip():
+                errors.append(
+                    f"{prefix}: safe-outputs.{key}.allowed-files entries must be non-empty strings"
+                )
+                continue
+            for probe in PROTECTED_PR_PROBE_PATHS:
+                if _pattern_matches_protected_path(entry, probe):
+                    errors.append(
+                        f"{prefix}: safe-outputs.{key}.allowed-files entry {entry!r} "
+                        f"must not match protected path {probe!r}"
+                    )
+                    break
+
+
 def check_yaml_workflow(path: Path) -> list[str]:
     """Validate a compiled or deterministic GitHub Actions YAML workflow."""
     errors: list[str] = []
@@ -118,6 +184,14 @@ def check_yaml_workflow(path: Path) -> list[str]:
     forbidden = sorted(triggers & FORBIDDEN_TRIGGERS)
     for trigger in forbidden:
         errors.append(f"{prefix}: forbidden trigger '{trigger}' is not allowed")
+
+    if path.name == "pr-activity.yml":
+        perms = doc.get("permissions")
+        if perms != {}:
+            errors.append(
+                f"{prefix}: pr-activity.yml must declare empty permissions ({{}}) "
+                f"(found {perms!r})"
+            )
     return errors
 
 
@@ -189,6 +263,7 @@ def check_agentic_workflow(path: Path) -> list[str]:
     raw_on = fm["on"] if "on" in fm else fm.get(True)
     if isinstance(raw_on, dict):
         _check_permissions_no_write(raw_on.get("permissions"), "on.permissions", prefix, errors)
+    _check_safe_outputs_pr_files(fm, prefix, errors)
 
     return errors
 

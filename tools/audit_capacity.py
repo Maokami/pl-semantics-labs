@@ -1,7 +1,8 @@
-"""Gate lab-audit execution on kill switch, credentials, failure hold, and daily cap."""
+"""Gate AI workflow execution on kill switch, credentials, failure hold, and daily cap."""
 
 from __future__ import annotations
 
+import argparse
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -11,6 +12,8 @@ from typing import Any, Callable, Mapping
 
 REPO = "Maokami/pl-semantics-labs"
 WORKFLOW_FILE = "lab-audit.lock.yml"
+DEFAULT_MODE_VAR = "LABS_AI_MODE"
+DEFAULT_FORCE_VAR = "AUDIT_FORCE"
 FAILURE_HOLD_WINDOW = timedelta(hours=24)
 DAILY_HISTORY_LOOKBACK = timedelta(days=1)
 DEFAULT_DAILY_AUTOMATIC_LIMIT = 2
@@ -116,13 +119,14 @@ def recent_failure_hold(
     *,
     read: Callable[[str], Any] = gh_api_get,
     repo: str = REPO,
+    workflow_file: str = WORKFLOW_FILE,
 ) -> tuple[dict[str, Any], datetime] | None:
     """Return (failed_run, hold_until) if head_sha failed non-infra within 24 hours."""
     since = now - FAILURE_HOLD_WINDOW
     page = 1
     while True:
         payload = read(
-            f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=50&page={page}"
+            f"repos/{repo}/actions/workflows/{workflow_file}/runs?per_page=50&page={page}"
         )
         runs = payload["workflow_runs"]
         for run in runs:
@@ -184,6 +188,7 @@ def daily_limit_reached(
     *,
     read: Callable[[str], Any] = gh_api_get,
     repo: str = REPO,
+    workflow_file: str = WORKFLOW_FILE,
 ) -> bool:
     """Return True if UTC automatic agent runs have reached limit since midnight."""
     oldest = midnight - DAILY_HISTORY_LOOKBACK
@@ -192,7 +197,7 @@ def daily_limit_reached(
     page = 1
     while True:
         payload = read(
-            f"repos/{repo}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=50&page={page}"
+            f"repos/{repo}/actions/workflows/{workflow_file}/runs?per_page=50&page={page}"
         )
         runs = payload["workflow_runs"]
         reached_oldest = False
@@ -223,16 +228,20 @@ def hold_reason(
     *,
     read: Callable[[str], Any] = gh_api_get,
     repo: str = REPO,
+    workflow_file: str = WORKFLOW_FILE,
+    daily_limit: int | None = None,
+    mode_var: str = DEFAULT_MODE_VAR,
+    force_var: str = DEFAULT_FORCE_VAR,
 ) -> str | None:
-    """Return a human-readable hold reason, or None if the audit may proceed."""
-    mode = (env.get("LABS_AI_MODE") or "auto").strip()
+    """Return a human-readable hold reason, or None if the workflow may proceed."""
+    mode = (env.get(mode_var) or "auto").strip()
     if mode != "auto":
-        return f"LABS_AI_MODE={mode}. AI audit is paused; run manual checks instead."
+        return f"{mode_var}={mode}. AI workflow ({workflow_file}) is paused; run manual checks instead."
 
     if env.get("HAS_KEY") != "true":
-        return "ANTHROPIC_API_KEY is not configured; skipping AI audit."
+        return "ANTHROPIC_API_KEY is not configured; skipping AI workflow."
 
-    force = env.get("AUDIT_FORCE", "").strip().lower() == "true"
+    force = env.get(force_var, "").strip().lower() == "true"
     if force:
         return None
 
@@ -242,26 +251,43 @@ def hold_reason(
         env.get("GITHUB_ACTOR", ""),
     )
     raw_limit = env.get("AUDIT_DAILY_LIMIT", "").strip()
-    daily_limit = int(raw_limit) if raw_limit.isdigit() else DEFAULT_DAILY_AUTOMATIC_LIMIT
+    if raw_limit.isdigit():
+        effective_limit = int(raw_limit)
+    elif daily_limit is not None:
+        effective_limit = daily_limit
+    else:
+        effective_limit = DEFAULT_DAILY_AUTOMATIC_LIMIT
 
     try:
         if head_sha:
-            failure = recent_failure_hold(head_sha, now, read=read, repo=repo)
+            failure = recent_failure_hold(
+                head_sha,
+                now,
+                read=read,
+                repo=repo,
+                workflow_file=workflow_file,
+            )
             if failure is not None:
                 run, _ = failure
                 return (
-                    "Lab reading audit failed on this revision during the past 24 hours "
+                    f"{workflow_file} failed on this revision during the past 24 hours "
                     f"({run.get('html_url', run.get('id'))}). Set force=true to override."
                 )
 
-        if not is_manual_dispatch and daily_limit > 0:
+        if not is_manual_dispatch and effective_limit > 0:
             midnight = now.astimezone(timezone.utc).replace(
                 hour=0, minute=0, second=0, microsecond=0
             )
-            if daily_limit_reached(midnight, daily_limit, read=read, repo=repo):
+            if daily_limit_reached(
+                midnight,
+                effective_limit,
+                read=read,
+                repo=repo,
+                workflow_file=workflow_file,
+            ):
                 return (
-                    f"UTC daily automatic run limit ({daily_limit}) reached. "
-                    "Automatic audits resume after 00:00 UTC."
+                    f"UTC daily automatic run limit ({effective_limit}) reached for {workflow_file}. "
+                    "Automatic runs resume after 00:00 UTC."
                 )
     except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
         return HISTORY_UNAVAILABLE
@@ -269,9 +295,28 @@ def hold_reason(
     return None
 
 
-def main() -> None:
-    repo = os.environ.get("GITHUB_REPOSITORY", REPO)
-    reason = hold_reason(os.environ, datetime.now(timezone.utc), repo=repo)
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse CLI arguments for generalized per-workflow capacity gating."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workflow-file", default=WORKFLOW_FILE)
+    parser.add_argument("--daily-limit", type=int, default=DEFAULT_DAILY_AUTOMATIC_LIMIT)
+    parser.add_argument("--mode-var", default=DEFAULT_MODE_VAR)
+    parser.add_argument("--force-var", default=DEFAULT_FORCE_VAR)
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", REPO))
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    reason = hold_reason(
+        os.environ,
+        datetime.now(timezone.utc),
+        repo=args.repo,
+        workflow_file=args.workflow_file,
+        daily_limit=args.daily_limit,
+        mode_var=args.mode_var,
+        force_var=args.force_var,
+    )
     ready = reason is None
 
     output_path = os.environ.get("GITHUB_OUTPUT")
@@ -287,7 +332,7 @@ def main() -> None:
         if summary_path:
             with Path(summary_path).open("a", encoding="utf-8") as handle:
                 handle.write(
-                    f"**Audit held ($0 AI cost)** · {reason}\n\n"
+                    f"**AI workflow held ($0 AI cost)** · {reason}\n\n"
                     "Deterministic workbook checks (`lake build`, `tools/starters.py`, "
                     "`tools/check_labs.py`, `tools/readings.py`, `tools/check_upstream_drift.py`) "
                     "remain available without AI capacity.\n"
