@@ -55,6 +55,34 @@ class PrepareAuditContextTests(unittest.TestCase):
         self.assertLessEqual(len(excerpt.encode("utf-8")), pac.MAX_EXCERPT_BYTES)
         self.assertIn("[TRUNCATED", excerpt)
 
+    def test_extract_section_strips_nav_inside_section(self):
+        import prepare_audit_context as pac
+
+        html = (
+            '<section>'
+            '<h2 id="ch01-s4">1.3. Evaluation judgments</h2>'
+            '<nav><a href="#prev">Previous chapter nav</a></nav>'
+            '<p>Real section body.</p>'
+            '</section>'
+        )
+        excerpt = pac.extract_section_text(html, "ch01-s4")
+        self.assertIn("Real section body.", excerpt)
+        self.assertNotIn("Previous chapter nav", excerpt)
+
+    def test_extract_section_truncates_multibyte_utf8_cleanly_at_24kb(self):
+        import prepare_audit_context as pac
+
+        unit = "가나다라⊢⇓😀 "
+        for pad in range(8):
+            with self.subTest(pad=pad):
+                huge_para = ("x" * pad) + (unit * 1800)
+                html = f'<section><h2 id="ch01-s4">Title</h2><p>{huge_para}</p></section>'
+                excerpt = pac.extract_section_text(html, "ch01-s4")
+                raw = excerpt.encode("utf-8")
+                self.assertLessEqual(len(raw), pac.MAX_EXCERPT_BYTES)
+                self.assertEqual(raw.decode("utf-8"), excerpt)
+                self.assertIn("[TRUNCATED", excerpt)
+
     def test_extract_section_raises_when_anchor_missing(self):
         import prepare_audit_context as pac
 

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from typing import Any, Callable, Mapping
 
-from check_upstream_drift import fetch_release_commit
+from check_upstream_drift import fetch_release_commit, is_trusted_issue
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "Maokami/pl-semantics-labs"
@@ -114,12 +114,13 @@ def collect_audit_history(
     """Inspect [lab audit] issues and recent successful runs for audited keys and recency."""
     audited_keys: set[str] = set()
     last_audited_by_session: dict[str, str] = {}
+    audited_releases_by_session: dict[str, set[str]] = {}
     latest_release_prefix: str | None = None
 
     issues = api_read(f"repos/{repo}/issues?state=all&per_page=100")
     if isinstance(issues, list):
         for issue in issues:
-            if not isinstance(issue, dict) or "pull_request" in issue:
+            if not isinstance(issue, dict) or not is_trusted_issue(issue):
                 continue
             title = str(issue.get("title") or "")
             if not title.startswith("[lab audit]"):
@@ -156,6 +157,7 @@ def collect_audit_history(
         created_at = str(run.get("created_at") or "")
         for session, rel_prefix, key in matched:
             audited_keys.add(key)
+            audited_releases_by_session.setdefault(session, set()).add(rel_prefix)
             if latest_release_prefix is None:
                 latest_release_prefix = rel_prefix
             prev = last_audited_by_session.get(session)
@@ -165,6 +167,7 @@ def collect_audit_history(
     return {
         "audited_keys": audited_keys,
         "last_audited_by_session": last_audited_by_session,
+        "audited_releases_by_session": audited_releases_by_session,
         "latest_release_prefix": latest_release_prefix,
     }
 
@@ -236,12 +239,19 @@ def select_audit_work(
         }
 
     history = collect_audit_history(api_read=api_read, repo=repo)
-    latest_release_prefix = history["latest_release_prefix"]
-    textbook_changed = (
-        latest_release_prefix is None
-        or latest_release_prefix != textbook_release_sha[:12]
-    )
+    rel_prefix = textbook_release_sha[:12]
+    audited_releases = history["audited_releases_by_session"]
 
+    def _audited_for_current_release(session_id: str) -> bool:
+        return (
+            rel_prefix in audited_releases.get(session_id, set())
+            or compute_audit_key(labs_head_sha, textbook_release_sha, session_id)
+            in history["audited_keys"]
+        )
+
+    textbook_changed = any(not _audited_for_current_release(s) for s in sessions)
+
+    labs_changed = True
     trigger_reason = "manual dispatch (round-robin)"
     if event_name == "schedule" and not force:
         commit_checker = has_recent_labs_commits or (
@@ -263,7 +273,7 @@ def select_audit_work(
         if labs_changed:
             reasons.append("workbook commits in current period")
         if textbook_changed:
-            reasons.append(f"textbook release changed ({textbook_release_sha[:12]})")
+            reasons.append(f"textbook release changed ({rel_prefix})")
         trigger_reason = "; ".join(reasons)
 
     last_audited = history["last_audited_by_session"]
@@ -275,6 +285,8 @@ def select_audit_work(
     selected = ordered[0]
     if not force:
         for candidate in ordered:
+            if event_name == "schedule" and not labs_changed and _audited_for_current_release(candidate):
+                continue
             candidate_key = compute_audit_key(labs_head_sha, textbook_release_sha, candidate)
             if candidate_key not in history["audited_keys"]:
                 selected = candidate

@@ -47,23 +47,27 @@ def _parse_frontmatter(path: Path) -> dict[Any, Any]:
     return data
 
 
-def _extract_budget_usd(args: Any) -> Decimal | None:
-    """Return numeric USD value from --max-budget-usd CLI argument, or None if absent."""
+def _extract_budget_values(args: Any) -> list[str]:
+    """Collect all --max-budget-usd CLI argument values in order of appearance."""
     if not isinstance(args, list):
-        return None
-    for idx, raw in enumerate(args):
-        token = str(raw)
-        value_str: str | None = None
-        if token == "--max-budget-usd" and idx + 1 < len(args):
-            value_str = str(args[idx + 1])
+        return []
+    values: list[str] = []
+    idx = 0
+    while idx < len(args):
+        token = str(args[idx])
+        if token == "--max-budget-usd":
+            if idx + 1 < len(args):
+                values.append(str(args[idx + 1]))
+                idx += 2
+            else:
+                values.append("")
+                idx += 1
         elif token.startswith("--max-budget-usd="):
-            value_str = token.split("=", 1)[1]
-        if value_str is not None:
-            try:
-                return Decimal(value_str)
-            except InvalidOperation:
-                return Decimal("-1")
-    return None
+            values.append(token.split("=", 1)[1])
+            idx += 1
+        else:
+            idx += 1
+    return values
 
 
 def _check_permissions_no_write(perms: Any, label: str, prefix: str, errors: list[str]) -> None:
@@ -139,13 +143,29 @@ def check_agentic_workflow(path: Path) -> list[str]:
         model = engine.get("model")
         if not isinstance(model, str) or not model.strip():
             errors.append(f"{prefix}: engine.model must be explicitly set")
-        budget = _extract_budget_usd(engine.get("args"))
-        if budget is None:
+        raw_budgets = _extract_budget_values(engine.get("args"))
+        if not raw_budgets:
             errors.append(f"{prefix}: engine.args must specify --max-budget-usd")
-        elif budget <= Decimal("0") or budget > MAX_BUDGET_USD:
+        elif len(raw_budgets) > 1:
             errors.append(
-                f"{prefix}: --max-budget-usd={budget} must be within (0, {MAX_BUDGET_USD}]"
+                f"{prefix}: engine.args must specify --max-budget-usd only once "
+                f"(found {len(raw_budgets)})"
             )
+        else:
+            raw_value = raw_budgets[0]
+            try:
+                budget = Decimal(raw_value)
+            except InvalidOperation:
+                budget = None
+            if budget is None or not budget.is_finite():
+                errors.append(
+                    f"{prefix}: --max-budget-usd={raw_value!r} must be a finite decimal "
+                    f"within (0, {MAX_BUDGET_USD}]"
+                )
+            elif budget <= Decimal("0") or budget > MAX_BUDGET_USD:
+                errors.append(
+                    f"{prefix}: --max-budget-usd={budget} must be within (0, {MAX_BUDGET_USD}]"
+                )
 
     _check_positive_int_limit(fm, "max-turns", MAX_TURNS_LIMIT, prefix, errors)
     _check_positive_int_limit(fm, "max-ai-credits", MAX_AI_CREDITS_LIMIT, prefix, errors)

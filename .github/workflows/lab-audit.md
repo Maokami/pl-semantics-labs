@@ -105,6 +105,10 @@ safe-outputs:
   report-failure-as-issue: false
   report-incomplete:
     create-issue: false
+  report-missing-tool:
+    create-issue: false
+  report-missing-data:
+    create-issue: false
 ---
 
 Audit only **Session ${{ needs.pre_activation.outputs.session }}** for textbook release
@@ -140,7 +144,7 @@ tool to avoid duplicates, then propose at most one `[lab audit]` issue. Include:
 - an exact short quotation from `/tmp/gh-aw/audit-context/textbook-section-*.txt`,
 - the smallest concrete change that resolves the discrepancy, and
 - both audit key markers verbatim at the end of the issue body:
-  `Audit key: \`${{ needs.pre_activation.outputs.audit_key }}\``
+  `` Audit key: `${{ needs.pre_activation.outputs.audit_key }}` ``
   `<!-- lab-audit-key: ${{ needs.pre_activation.outputs.audit_key }} -->`
 
 If no reproducible discrepancy is found, call `noop` and quote a brief phrase from the prepared

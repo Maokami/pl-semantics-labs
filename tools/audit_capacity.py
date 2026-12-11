@@ -15,6 +15,7 @@ FAILURE_HOLD_WINDOW = timedelta(hours=24)
 DAILY_HISTORY_LOOKBACK = timedelta(days=1)
 DEFAULT_DAILY_AUTOMATIC_LIMIT = 2
 CLAUDE_EXECUTION_STEP = "Execute Claude Code CLI"
+INTAKE_VALIDATION_STEP = ("pre_activation", "Select audit session")
 HISTORY_UNAVAILABLE = (
     "Actions run history is unavailable. "
     "Check GitHub status, API rate limits, and actions:read access."
@@ -42,21 +43,21 @@ def human_dispatch(event: str | None, actor: str) -> bool:
     return event == "workflow_dispatch" and human_actor(actor)
 
 
-def infra_start_failure(
-    run_id: int,
-    *,
-    read: Callable[[str], Any] = gh_api_get,
-    repo: str = REPO,
-) -> bool:
-    """Return True if a failed run failed only in container/runner startup steps."""
-    jobs = read(f"repos/{repo}/actions/runs/{int(run_id)}/jobs?per_page=100")["jobs"]
+def _failed_jobs_and_steps(
+    jobs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
+    failed_jobs = [job for job in jobs if job.get("conclusion") == "failure"]
     failures = [
         (job["name"], step["name"])
-        for job in jobs
-        if job.get("conclusion") == "failure"
+        for job in failed_jobs
         for step in job.get("steps", [])
         if step.get("conclusion") == "failure"
     ]
+    return failed_jobs, failures
+
+
+def _is_infra_start_failure(jobs: list[dict[str, Any]]) -> bool:
+    failed_jobs, failures = _failed_jobs_and_steps(jobs)
     startup_steps = {
         ("agent", "Download container images"),
         ("agent", "Set up job"),
@@ -67,12 +68,46 @@ def infra_start_failure(
             failure in startup_steps or failure == ("conclusion", "Handle agent failure")
             for failure in failures
         )
-        and all(
-            job["name"] in {"agent", "conclusion"}
-            for job in jobs
-            if job.get("conclusion") == "failure"
-        )
+        and all(job["name"] in {"agent", "conclusion"} for job in failed_jobs)
     )
+
+
+def _is_pre_activation_input_failure(jobs: list[dict[str, Any]]) -> bool:
+    """Return True if failure occurred solely in pre_activation intake before agent started."""
+    failed_jobs, failures = _failed_jobs_and_steps(jobs)
+    agent_started = any(
+        job.get("name") == "agent" and job.get("conclusion") not in {None, "skipped"}
+        for job in jobs
+    )
+    return (
+        not agent_started
+        and bool(failed_jobs)
+        and all(job["name"] == "pre_activation" for job in failed_jobs)
+        and bool(failures)
+        and all(failure == INTAKE_VALIDATION_STEP for failure in failures)
+    )
+
+
+def infra_start_failure(
+    run_id: int,
+    *,
+    read: Callable[[str], Any] = gh_api_get,
+    repo: str = REPO,
+) -> bool:
+    """Return True if a failed run failed only in container/runner startup steps."""
+    jobs = read(f"repos/{repo}/actions/runs/{int(run_id)}/jobs?per_page=100")["jobs"]
+    return _is_infra_start_failure(jobs)
+
+
+def non_blocking_failure(
+    run_id: int,
+    *,
+    read: Callable[[str], Any] = gh_api_get,
+    repo: str = REPO,
+) -> bool:
+    """Return True if a failed run should not trigger the 24-hour revision failure hold."""
+    jobs = read(f"repos/{repo}/actions/runs/{int(run_id)}/jobs?per_page=100")["jobs"]
+    return _is_infra_start_failure(jobs) or _is_pre_activation_input_failure(jobs)
 
 
 def recent_failure_hold(
@@ -97,7 +132,7 @@ def recent_failure_hold(
             if (
                 run.get("conclusion") == "failure"
                 and run.get("head_sha") == head_sha
-                and not infra_start_failure(int(run["id"]), read=read, repo=repo)
+                and not non_blocking_failure(int(run["id"]), read=read, repo=repo)
             ):
                 return run, created + FAILURE_HOLD_WINDOW
         if len(runs) < 50:
@@ -121,14 +156,13 @@ def _count_automatic_agent_attempts_today(
             actor_login = (run.get("actor") or {}).get("login", "")
             if human_dispatch(run.get("event"), actor_login):
                 continue
-            jobs_path = f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"
         else:
             attempt_record = read(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
             actor_login = (attempt_record.get("triggering_actor") or {}).get("login", "")
             if human_actor(actor_login):
                 continue
-            jobs_path = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
 
+        jobs_path = f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"
         jobs = read(jobs_path)["jobs"]
         executed_today = any(
             step.get("name") == CLAUDE_EXECUTION_STEP

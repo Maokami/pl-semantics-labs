@@ -80,10 +80,18 @@ class AuditIntakeTests(unittest.TestCase):
             root = Path(td)
             _create_sessions(root)
 
-            # Duplicate in existing [lab audit] issue comment marker
+            # Duplicate in existing trusted [lab audit] issue comment marker
             def api_with_issue(path):
                 if "/issues?" in path:
-                    return [{"number": 9, "title": "[lab audit] Session 01", "body": f"Details\n<!-- lab-audit-key: {key} -->"}]
+                    return [
+                        {
+                            "number": 9,
+                            "title": "[lab audit] Session 01",
+                            "user": {"login": "github-actions[bot]"},
+                            "author_association": "NONE",
+                            "body": f"Details\n<!-- lab-audit-key: {key} -->",
+                        }
+                    ]
                 return {"workflow_runs": [], "artifacts": [], "jobs": []}
 
             skipped = ai.select_audit_work(
@@ -155,43 +163,54 @@ class AuditIntakeTests(unittest.TestCase):
             self.assertFalse(skipped_staged["run"])
             self.assertIn("already audited", skipped_staged["reason"].lower())
 
-    def test_schedule_runs_on_textbook_release_change_and_skips_when_neither_changed(self):
+    def test_schedule_rotates_all_sessions_after_textbook_release_change_then_skips(self):
         import audit_intake as ai
 
         labs_sha = "a" * 40
         old_rel = "1" * 40
         new_rel = "2" * 40
-        old_key = hashlib.sha256(f"{labs_sha}:{old_rel}:01".encode()).hexdigest()
 
-        def api_prev_run(path):
-            if "/issues?" in path:
-                return []
-            if "/runs?" in path:
-                return {
-                    "workflow_runs": [
-                        {
-                            "id": 600,
-                            "status": "completed",
-                            "conclusion": "success",
-                            "created_at": "2026-12-01T02:20:00Z",
+        def make_api(audited_runs):
+            # audited_runs: list of (run_id, session, rel_sha, created_at)
+            def fake_api(path):
+                if "/issues?" in path:
+                    return []
+                if "/runs?" in path:
+                    return {
+                        "workflow_runs": [
+                            {
+                                "id": run_id,
+                                "status": "completed",
+                                "conclusion": "success",
+                                "created_at": created_at,
+                            }
+                            for run_id, _, _, created_at in audited_runs
+                        ]
+                    }
+                for run_id, session, rel_sha, _ in audited_runs:
+                    if f"/runs/{run_id}/artifacts" in path:
+                        key = hashlib.sha256(f"{labs_sha}:{rel_sha}:{session}".encode()).hexdigest()
+                        return {
+                            "artifacts": [
+                                {"name": f"lab-audit-s{session}-rel-{rel_sha[:12]}-key-{key}", "expired": False}
+                            ]
                         }
-                    ]
-                }
-            if "/runs/600/artifacts" in path:
-                return {
-                    "artifacts": [
-                        {"name": f"lab-audit-s01-rel-{old_rel[:12]}-key-{old_key}", "expired": False}
-                    ]
-                }
-            if "/runs/600/jobs" in path:
-                return {"jobs": [{"name": "agent", "conclusion": "success"}]}
-            raise AssertionError(f"Unexpected path: {path}")
+                    if f"/runs/{run_id}/jobs" in path:
+                        return {"jobs": [{"name": "agent", "conclusion": "success"}]}
+                raise AssertionError(f"Unexpected path: {path}")
+
+            return fake_api
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             _create_sessions(root)
 
-            # Neither labs commits nor textbook release changed -> skip ($0)
+            # All three sessions audited for old_rel -> neither labs nor textbook changed -> skip ($0)
+            all_old = [
+                (603, "03", old_rel, "2026-11-16T02:20:00Z"),
+                (602, "02", old_rel, "2026-11-01T02:20:00Z"),
+                (601, "01", old_rel, "2026-10-16T02:20:00Z"),
+            ]
             no_change = ai.select_audit_work(
                 root=root,
                 requested_session="",
@@ -201,13 +220,13 @@ class AuditIntakeTests(unittest.TestCase):
                 textbook_release_sha=old_rel,
                 now=NOW,
                 has_recent_labs_commits=lambda start: False,
-                api_read=api_prev_run,
+                api_read=make_api(all_old),
             )
             self.assertFalse(no_change["run"])
             self.assertIn("neither", no_change["reason"].lower())
 
-            # Textbook release changed (no local commits) -> runs and picks round-robin session 02!
-            rel_changed = ai.select_audit_work(
+            # Textbook release changed to new_rel, no local commits -> picks least-recent session 01
+            rel_step1 = ai.select_audit_work(
                 root=root,
                 requested_session="",
                 force=False,
@@ -216,11 +235,69 @@ class AuditIntakeTests(unittest.TestCase):
                 textbook_release_sha=new_rel,
                 now=NOW,
                 has_recent_labs_commits=lambda start: False,
-                api_read=api_prev_run,
+                api_read=make_api(all_old),
             )
-            self.assertTrue(rel_changed["run"])
-            self.assertEqual(rel_changed["session"], "02")
-            self.assertIn("textbook", rel_changed["trigger_reason"].lower())
+            self.assertTrue(rel_step1["run"])
+            self.assertEqual(rel_step1["session"], "01")
+            self.assertIn("textbook", rel_step1["trigger_reason"].lower())
+
+            # After Session 01 finishes for new_rel, next biweekly run MUST pick Session 02 (not skip!)
+            after_s01 = [(604, "01", new_rel, "2026-12-01T02:20:00Z"), *all_old]
+            rel_step2 = ai.select_audit_work(
+                root=root,
+                requested_session="",
+                force=False,
+                event_name="schedule",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=new_rel,
+                now=NOW,
+                has_recent_labs_commits=lambda start: False,
+                api_read=make_api(after_s01),
+            )
+            self.assertTrue(rel_step2["run"])
+            self.assertEqual(rel_step2["session"], "02")
+
+            # Even if labs HEAD moved via non-workbook commit (labs_changed=False) and 01 is oldest,
+            # 01 is already audited for new_rel so 02 (still on old_rel) must be selected.
+            non_wb_sha = "c" * 40
+            mixed_order = [
+                (612, "03", old_rel, "2026-12-03T02:20:00Z"),
+                (611, "02", old_rel, "2026-12-02T02:20:00Z"),
+                (610, "01", new_rel, "2026-12-01T02:20:00Z"),
+            ]
+            rel_non_wb = ai.select_audit_work(
+                root=root,
+                requested_session="",
+                force=False,
+                event_name="schedule",
+                labs_head_sha=non_wb_sha,
+                textbook_release_sha=new_rel,
+                now=NOW,
+                has_recent_labs_commits=lambda start: False,
+                api_read=make_api(mixed_order),
+            )
+            self.assertTrue(rel_non_wb["run"])
+            self.assertEqual(rel_non_wb["session"], "02")
+
+            # After Sessions 01, 02, 03 all finish for new_rel, next biweekly run skips ($0)
+            after_all_new = [
+                (606, "03", new_rel, "2026-12-16T02:20:00Z"),
+                (605, "02", new_rel, "2026-12-08T02:20:00Z"),
+                *after_s01,
+            ]
+            rel_done = ai.select_audit_work(
+                root=root,
+                requested_session="",
+                force=False,
+                event_name="schedule",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=new_rel,
+                now=NOW,
+                has_recent_labs_commits=lambda start: False,
+                api_read=make_api(after_all_new),
+            )
+            self.assertFalse(rel_done["run"])
+            self.assertIn("neither", rel_done["reason"].lower())
 
     def test_cli_exits_nonzero_on_invalid_session(self):
         import audit_intake as ai
@@ -294,8 +371,18 @@ class AuditIntakeTests(unittest.TestCase):
             def api_all_audited(path):
                 if "/issues?" in path:
                     return [
-                        {"title": "[lab audit] S1", "body": f"Audit key: `{key1}`"},
-                        {"title": "[lab audit] S2", "body": f"Audit key: `{key2}`"},
+                        {
+                            "title": "[lab audit] S1",
+                            "user": {"login": "github-actions[bot]"},
+                            "author_association": "NONE",
+                            "body": f"Audit key: `{key1}`",
+                        },
+                        {
+                            "title": "[lab audit] S2",
+                            "user": {"login": "Maokami"},
+                            "author_association": "OWNER",
+                            "body": f"Audit key: `{key2}`",
+                        },
                     ]
                 if "/runs?" in path:
                     return {
@@ -323,6 +410,119 @@ class AuditIntakeTests(unittest.TestCase):
             )
             self.assertFalse(all_done["run"])
             self.assertIn("all sessions already audited", all_done["reason"].lower())
+
+    def test_artifact_with_skipped_agent_job_does_not_suppress_audit(self):
+        import audit_intake as ai
+
+        labs_sha = "a" * 40
+        rel_sha = "b" * 40
+        key1 = hashlib.sha256(f"{labs_sha}:{rel_sha}:01".encode()).hexdigest()
+
+        def api_skipped_agent_only(path):
+            if "/issues?" in path:
+                return []
+            if "/runs?" in path:
+                return {
+                    "workflow_runs": [
+                        {
+                            "id": 750,
+                            "status": "completed",
+                            "conclusion": "success",
+                            "created_at": "2026-12-10T01:00:00Z",
+                        }
+                    ]
+                }
+            if "/runs/750/artifacts" in path:
+                return {"artifacts": [{"name": f"lab-audit-s01-rel-{rel_sha[:12]}-key-{key1}"}]}
+            if "/runs/750/jobs" in path:
+                return {"jobs": [{"name": "agent", "conclusion": "skipped"}]}
+            raise AssertionError(f"Unexpected path: {path}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_sessions(root)
+            decision = ai.select_audit_work(
+                root=root,
+                requested_session="01",
+                force=False,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_skipped_agent_only,
+            )
+            self.assertTrue(decision["run"])
+            self.assertEqual(decision["session"], "01")
+
+    def test_ignores_untrusted_spoofed_lab_audit_issues_and_prs(self):
+        import audit_intake as ai
+
+        labs_sha = "a" * 40
+        rel_sha = "b" * 40
+        key1 = hashlib.sha256(f"{labs_sha}:{rel_sha}:01".encode()).hexdigest()
+
+        def api_spoofed(path):
+            if "/issues?" in path:
+                return [
+                    {
+                        "number": 81,
+                        "title": "[lab audit] Spoofed by external user",
+                        "user": {"login": "external-user"},
+                        "author_association": "NONE",
+                        "body": f"<!-- lab-audit-key: {key1} -->",
+                    },
+                    {
+                        "number": 82,
+                        "title": "[lab audit] PR masquerading as issue",
+                        "user": {"login": "Maokami"},
+                        "author_association": "OWNER",
+                        "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/82"},
+                        "body": f"<!-- lab-audit-key: {key1} -->",
+                    },
+                ]
+            return {"workflow_runs": [], "artifacts": [], "jobs": []}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _create_sessions(root)
+            decision = ai.select_audit_work(
+                root=root,
+                requested_session="01",
+                force=False,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_spoofed,
+            )
+            self.assertTrue(decision["run"])
+            self.assertEqual(decision["session"], "01")
+
+            # Trusted app bot issue IS respected
+            def api_trusted_app_bot(path):
+                if "/issues?" in path:
+                    return [
+                        {
+                            "number": 83,
+                            "title": "[lab audit] Trusted app bot",
+                            "user": {"login": "maokami-pl-textbook[bot]"},
+                            "author_association": "NONE",
+                            "body": f"<!-- lab-audit-key: {key1} -->",
+                        }
+                    ]
+                return {"workflow_runs": [], "artifacts": [], "jobs": []}
+
+            trusted = ai.select_audit_work(
+                root=root,
+                requested_session="01",
+                force=False,
+                event_name="workflow_dispatch",
+                labs_head_sha=labs_sha,
+                textbook_release_sha=rel_sha,
+                now=NOW,
+                api_read=api_trusted_app_bot,
+            )
+            self.assertFalse(trusted["run"])
 
 
 if __name__ == "__main__":

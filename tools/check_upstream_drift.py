@@ -34,7 +34,33 @@ PINNED_UPSTREAM_MAP: dict[str, tuple[str, str]] = {
 }
 
 COMMIT_RE = re.compile(r"\b[0-9a-f]{40}\b")
+URL_RE = re.compile(r"https?://[^\s)\]>]+")
 THEOREM_REF_RE = re.compile(r"\b(Theorem|Lemma|Proposition|Corollary|Definition)\s+(\d+\.\d+)\b")
+TRUSTED_ISSUE_BOTS = frozenset({"github-actions[bot]", "maokami-pl-textbook[bot]"})
+TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+
+
+def is_trusted_author(item: dict[str, Any]) -> bool:
+    """Return True if a GitHub issue or comment was authored by a trusted bot or maintainer."""
+    login = str((item.get("user") or {}).get("login") or "")
+    if login in TRUSTED_ISSUE_BOTS:
+        return True
+    association = str(item.get("author_association") or "").upper()
+    return association in TRUSTED_AUTHOR_ASSOCIATIONS
+
+
+def is_trusted_issue(issue: dict[str, Any]) -> bool:
+    """Return True if an issue (excluding pull requests) is from a trusted bot or maintainer."""
+    return "pull_request" not in issue and is_trusted_author(issue)
+
+
+def extract_recorded_textbook_commits(upstream_md: str) -> list[str]:
+    """Extract textbook commit SHAs from UPSTREAM.md while ignoring external reference repo URLs."""
+    sanitized = URL_RE.sub(
+        lambda m: m.group(0) if UPSTREAM_REPO.lower() in m.group(0).lower() else "",
+        upstream_md,
+    )
+    return sorted(set(COMMIT_RE.findall(sanitized)))
 
 
 def fetch_url_bytes(url: str, *, retries: int = HTTP_RETRIES, timeout: int = HTTP_TIMEOUT_SECONDS) -> bytes:
@@ -265,7 +291,7 @@ def collect_drift_report(
     """Run all deterministic upstream drift checks and compute a stable content hash."""
     release_commit = fetch_release_commit(fetch)
     upstream_md = (root / "UPSTREAM.md").read_text(encoding="utf-8")
-    recorded_commits = sorted(set(COMMIT_RE.findall(upstream_md)))
+    recorded_commits = extract_recorded_textbook_commits(upstream_md)
 
     pinned_files, findings = compare_pinned_files(root, release_commit, fetch=fetch)
 
@@ -455,7 +481,7 @@ def sync_drift_issue(
             issue
             for issue in open_issues
             if isinstance(issue, dict)
-            and "pull_request" not in issue
+            and is_trusted_issue(issue)
             and str(issue.get("title", "")).startswith(ISSUE_TITLE_PREFIX)
         ),
         None,
@@ -485,7 +511,12 @@ def sync_drift_issue(
 
     resolved_marker = f"<!-- upstream-drift-resolved: {drift_hash} -->"
     comments = api_call("GET", f"repos/{repo}/issues/{int(existing['number'])}/comments?per_page=100")
-    if any(resolved_marker in (comment.get("body") or "") for comment in comments):
+    if any(
+        isinstance(comment, dict)
+        and is_trusted_author(comment)
+        and resolved_marker in (comment.get("body") or "")
+        for comment in comments
+    ):
         return "already_resolved"
 
     comment_body = (
